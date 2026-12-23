@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.3.14 - 2026-12-23
 
+- NOTE SURVIVES A VARIANT PICK: on an item with variations, picking another
+  variant to compare wiped what the reviewer had typed in the note box. The
+  note now resets only when moving to another item.
 - POP-OUT PANEL: a new header button moves the review card into its own
   browser window, so it can sit on a second screen while the page under
   review keeps the full first screen. The spotlight and word highlights stay
