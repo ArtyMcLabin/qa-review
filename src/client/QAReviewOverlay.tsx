@@ -46,6 +46,8 @@ import {
   ExternalLink,
   Minimize2,
   Monitor,
+  PictureInPicture2,
+  PanelLeftClose,
   Smartphone,
   ClipboardCheck,
 } from "lucide-react";
@@ -91,6 +93,12 @@ import {
 } from "./preview.js";
 import { codenameFor, formatQARef } from "../shared/codename.js";
 import { ensureQAStyles } from "./styles.js";
+import {
+  moveToOtherScreen,
+  openPopoutWindow,
+  readPopoutPref,
+  writePopoutPref,
+} from "./popout.js";
 
 const RING = 8; // px padding of the spotlight around the target
 const CARD_W = 340;
@@ -351,6 +359,9 @@ export function QAReviewOverlay({
   // Phone-sized same-origin preview of the current page (Approve Mobile on desktop).
   const [mobilePreview, setMobilePreview] = React.useState(false);
   const previewIframeRef = React.useRef<HTMLIFrameElement | null>(null);
+  // POP-OUT (0.3.14): the review card lives in its own window (other screen by
+  // default); spotlight + highlights stay on this page. null = docked.
+  const [popout, setPopout] = React.useState<Window | null>(null);
 
   const journeyIdx = journey ? journeyIndex(journey.pages, target) : -1;
   const inJourney = !!journey && journeyIdx >= 0;
@@ -430,7 +441,7 @@ export function QAReviewOverlay({
   // check, so dragging is unaffected.
   React.useEffect(() => {
     if (typeof window.matchMedia !== "function") return;
-    if (!active || finished || minimized || mobilePreview) return;
+    if (!active || finished || minimized || mobilePreview || popout) return;
     const onPointerDown = (e: PointerEvent) => {
       if (!window.matchMedia(`(max-width: ${AUTO_BUBBLE_MAX_WIDTH_PX}px)`).matches) return;
       const target = e.target as Node | null;
@@ -440,7 +451,74 @@ export function QAReviewOverlay({
     };
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
-  }, [active, finished, minimized, mobilePreview]);
+  }, [active, finished, minimized, mobilePreview, popout]);
+
+  // POP-OUT handlers. popOut runs inside the click (popup blockers need the
+  // user gesture), then corrects the placement onto another screen async.
+  const popOut = React.useCallback(() => {
+    const w = openPopoutWindow(window);
+    if (!w) return; // blocked: stay docked, nothing else changes
+    ensureQAStyles(w.document);
+    setMinimized(false);
+    setPopout(w);
+    writePopoutPref(true);
+    void moveToOtherScreen(w, window);
+  }, []);
+  const dockBack = React.useCallback(() => {
+    setPopout((w) => {
+      if (w && !w.closed) w.close();
+      return null;
+    });
+    writePopoutPref(false);
+  }, []);
+
+  // Re-attach after a journey page hop: the window a previous page opened is
+  // still there under its name; take it over instead of docking.
+  React.useEffect(() => {
+    if (!active || embedded || !readPopoutPref()) return;
+    const w = openPopoutWindow(window, true);
+    if (!w) {
+      writePopoutPref(false);
+      return;
+    }
+    ensureQAStyles(w.document);
+    setPopout(w);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
+
+  // The reviewer closed the pop-out window -> dock the panel back here.
+  // Leaving this page (journey hop) leaves a "loading" line in the window so
+  // it never shows a dead panel while the next page boots.
+  React.useEffect(() => {
+    if (!popout) return;
+    const t = window.setInterval(() => {
+      if (popout.closed) {
+        setPopout(null);
+        writePopoutPref(false);
+      }
+    }, 400);
+    const onLeave = () => {
+      try {
+        const root = popout.document.getElementById("qar-popout-root");
+        if (root && !popout.closed) {
+          root.innerHTML =
+            '<div style="font:14px system-ui,sans-serif;color:#94a3b8;padding:24px">Loading the next page…</div>';
+        }
+      } catch {
+        /* window gone */
+      }
+    };
+    window.addEventListener("pagehide", onLeave);
+    return () => {
+      window.clearInterval(t);
+      window.removeEventListener("pagehide", onLeave);
+    };
+  }, [popout]);
+
+  // Closing this tab or exiting QA closes the pop-out with it.
+  React.useEffect(() => {
+    if (popout && !active) dockBack();
+  }, [popout, active, dockBack]);
 
   // Hydrate verdicts and LAND on the first outstanding item. The DURABLE
   // server ledger is the source of truth; localStorage is only a fast cache.
@@ -782,6 +860,17 @@ export function QAReviewOverlay({
     else if (inJourney) setFinished(true);
   }, [index, roundTotal, inJourney]);
   const exit = React.useCallback(() => setActive(false), []);
+  // Minimizing a popped-out panel docks it first: the bubble lives on the page.
+  const minimize = React.useCallback(() => {
+    dockBack();
+    setMinimized(true);
+  }, [dockBack]);
+
+  // Round over: the finish panel shows on the page, so the pop-out closes -
+  // unless a journey hop is about to load the next page, which re-attaches it.
+  React.useEffect(() => {
+    if (finished && popout && journeyFinishView(inJourney, journeyComplete) !== "loading") dockBack();
+  }, [finished, popout, inJourney, journeyComplete, dockBack]);
 
   // Same-origin phone-frame URL of the CURRENT page (embed marker keeps the
   // iframe's own overlay dormant). Recomputed each time the preview opens.
@@ -816,19 +905,26 @@ export function QAReviewOverlay({
   React.useEffect(() => {
     if (!active || finished || minimized) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLTextAreaElement) return;
+      // tagName, not instanceof: a textarea in the pop-out window belongs to
+      // another realm and fails `instanceof HTMLTextAreaElement` (0.3.14).
+      const tag = (e.target as Element | null)?.tagName;
+      if (tag === "TEXTAREA" || tag === "INPUT") return;
       if (e.key === "a" || e.key === "A") {
         if (hintDevice) approveDevice(hintDevice);
       } else if (e.key === "r" || e.key === "R") reject();
       else if (e.key === "ArrowRight") next();
       else if (e.key === "ArrowLeft") prev();
       else if (e.key === "u" || e.key === "U" || ((e.key === "z" || e.key === "Z") && (e.ctrlKey || e.metaKey))) undo();
-      else if (e.key === "m" || e.key === "M") setMinimized(true);
+      else if (e.key === "m" || e.key === "M") minimize();
       else if (e.key === "Escape") exit();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [active, finished, minimized, reject, approveDevice, hintDevice, next, prev, exit, undo]);
+    popout?.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      popout?.removeEventListener("keydown", onKey);
+    };
+  }, [active, finished, minimized, reject, approveDevice, hintDevice, next, prev, exit, undo, popout, minimize]);
 
   // Live NAVIGATION count of the current page (unverdicted = untouched this
   // run; rejects/partials are handled - see 0.3.2).
@@ -1025,6 +1121,10 @@ export function QAReviewOverlay({
   }, [finished, submitUrl, saveToDb, sessionVerdicts]);
 
   if (!active || !hydrated || typeof document === "undefined") return null;
+
+  // Where the review card renders: the pop-out window's root, or this page.
+  const popoutRoot = popout && !popout.closed ? popout.document.getElementById("qar-popout-root") : null;
+  const wrapCard = (card: React.ReactElement) => (popoutRoot ? createPortal(card, popoutRoot) : card);
 
   // Inline CSS-variable overrides for the injected default theme.
   const themeStyle = {
@@ -1261,22 +1361,32 @@ export function QAReviewOverlay({
         <div aria-hidden className="qar-theme qar-dim" style={themeStyle} />
       )}
 
-      {/* Review card */}
+      {/* Review card - in the pop-out window when popped out (0.3.14). */}
+      {wrapCard(
       <div
         ref={cardRef}
         className="qar-theme qar-card"
+        data-qar-popped={popoutRoot ? "" : undefined}
         style={{
           ...themeStyle,
-          ...(pos
-            ? { top: pos.y, left: pos.x }
-            : currentIsTask
-              ? { top: "50%", left: "50%", transform: "translate(-50%, -50%)" }
-              : { top: 24, left: 16 }),
-          width: CARD_W,
-          height: CARD_H,
+          ...(popoutRoot
+            ? { top: 0, left: 0, width: "100%", height: "100%", borderRadius: 0, border: "none" }
+            : {
+                ...(pos
+                  ? { top: pos.y, left: pos.x }
+                  : currentIsTask
+                    ? { top: "50%", left: "50%", transform: "translate(-50%, -50%)" }
+                    : { top: 24, left: 16 }),
+                width: CARD_W,
+                height: CARD_H,
+              }),
         }}
       >
-        <div className="qar-card-header" onPointerDown={onCardDragStart} style={{ cursor: "move" }}>
+        <div
+          className="qar-card-header"
+          onPointerDown={popoutRoot ? undefined : onCardDragStart}
+          style={{ cursor: popoutRoot ? "default" : "move" }}
+        >
           <span
             className="qar-counter"
             data-qatip={`Position in this page's review round${
@@ -1327,7 +1437,20 @@ export function QAReviewOverlay({
             </button>
             <button
               type="button"
-              onClick={() => setMinimized(true)}
+              onClick={popoutRoot ? dockBack : popOut}
+              aria-label={popoutRoot ? "Dock the panel back into the page" : "Pop the panel out to its own window"}
+              data-qatip={
+                popoutRoot
+                  ? "Dock: bring the panel back into the page (closing this window does the same)"
+                  : "Pop out: move the panel to its own window, on your other screen"
+              }
+              className="qar-tool-btn"
+            >
+              {popoutRoot ? <PanelLeftClose size={14} /> : <PictureInPicture2 size={14} />}
+            </button>
+            <button
+              type="button"
+              onClick={minimize}
               aria-label="Minimize to a floating bubble"
               data-qatip="Minimize: collapse into a floating bubble (M). Tap the bubble to restore."
               className="qar-tool-btn"
@@ -1600,7 +1723,8 @@ export function QAReviewOverlay({
             )}
           </span>
         </div>
-      </div>
+      </div>,
+      )}
     </>,
     document.body,
   );

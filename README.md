@@ -50,6 +50,9 @@ switches never lose progress.
   reference items by name. Included in state GET responses.
 - **Minimize bubble** - the panel collapses to a draggable floating bubble
   (mouse + touch); tap to restore.
+- **Pop-out panel** - one header button moves the review card into its own
+  window, placed on your other screen (Chromium Window Management API, with a
+  plain fallback); the page keeps its highlights, closing the window docks it.
 - **No CSS toolchain required** - the overlay injects its own stylesheet;
   brand colors come from a small theme prop.
 
