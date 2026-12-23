@@ -548,14 +548,19 @@ export function QAReviewOverlay({
 
   // Restore any existing note when revisiting a step. keepNoteRef (set by Undo)
   // wins once so Undo keeps what was typed instead of wiping the textarea.
+  // Keyed on the item's ID and its stored note, never the item OBJECT: picking a
+  // variant re-renders the host with a new item object (variations.current
+  // changed), and keying on that wiped what the reviewer was typing.
+  const currentId = current?.id;
+  const storedNote = currentId ? results[currentId]?.note : undefined;
   React.useEffect(() => {
     if (keepNoteRef.current !== null) {
       setNote(keepNoteRef.current);
       keepNoteRef.current = null;
       return;
     }
-    if (current) setNote(results[current.id]?.note ?? "");
-  }, [index, current, results]);
+    if (currentId) setNote(storedNote ?? "");
+  }, [index, currentId, storedNote]);
 
   // Drag the panel by its header (pointer events: mouse + touch).
   const onCardDragStart = usePointerDrag(
