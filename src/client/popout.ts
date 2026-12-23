@@ -1,0 +1,162 @@
+"use client";
+
+// POP-OUT PANEL (0.3.14): the review card moves into its own browser window,
+// placed on the reviewer's OTHER screen by default, while the spotlight and
+// highlights stay on the page under review.
+//
+// Placement has two layers:
+//  1. Synchronous guess at click time (window.open must run inside the click,
+//     or the popup blocker eats it): just past the right edge of the current
+//     browser window - on an extended desktop that is the neighbouring screen.
+//  2. Async correction via the Window Management API (Chromium,
+//     window.getScreenDetails). With permission we know every screen and move
+//     the window onto one that is not the current one. No API / permission
+//     denied = the guess stands; the window still opens.
+
+export const POPOUT_WINDOW_NAME = "qa-review-panel";
+export const POPOUT_WIDTH = 380;
+export const POPOUT_HEIGHT = 640;
+/** sessionStorage key: "the reviewer wants the panel popped out" (survives journey page hops). */
+export const POPOUT_PREF_KEY = "qa-review:popout";
+
+export interface ScreenBox {
+  availLeft: number;
+  availTop: number;
+  availWidth: number;
+  availHeight: number;
+}
+
+export interface Placement {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** Centre a window of the given size inside a screen's available area. */
+export function placeOnScreen(s: ScreenBox, width = POPOUT_WIDTH, height = POPOUT_HEIGHT): Placement {
+  const w = Math.min(width, s.availWidth);
+  const h = Math.min(height, s.availHeight);
+  return {
+    left: Math.round(s.availLeft + (s.availWidth - w) / 2),
+    top: Math.round(s.availTop + (s.availHeight - h) / 2),
+    width: w,
+    height: h,
+  };
+}
+
+/**
+ * Pick the screen to pop out onto: the first screen that is not the current
+ * one, preferring non-primary when the current screen IS primary. Null when
+ * there is only one screen (caller then keeps the current-screen placement).
+ */
+export function pickOtherScreen<T extends ScreenBox & { isPrimary?: boolean }>(
+  screens: readonly T[],
+  current: T | ScreenBox | null | undefined,
+): T | null {
+  if (!screens.length) return null;
+  const same = (a: ScreenBox, b: ScreenBox) =>
+    a.availLeft === b.availLeft &&
+    a.availTop === b.availTop &&
+    a.availWidth === b.availWidth &&
+    a.availHeight === b.availHeight;
+  const others = current ? screens.filter((s) => !same(s, current)) : screens.filter((s) => !s.isPrimary);
+  if (!others.length) return null;
+  return others.find((s) => !s.isPrimary) ?? others[0];
+}
+
+/**
+ * Synchronous best guess, no permissions: right of the current browser
+ * window. On a single screen the browser clamps it back on-screen, which is
+ * still a usable separate window.
+ */
+export function guessPlacement(win: {
+  screenX: number;
+  screenY: number;
+  outerWidth: number;
+}): Placement {
+  return { left: win.screenX + win.outerWidth + 40, top: win.screenY + 40, width: POPOUT_WIDTH, height: POPOUT_HEIGHT };
+}
+
+export function featuresFor(p: Placement): string {
+  return `popup=yes,width=${p.width},height=${p.height},left=${p.left},top=${p.top}`;
+}
+
+type ScreenDetailsLike = { screens: readonly (ScreenBox & { isPrimary?: boolean })[]; currentScreen: ScreenBox };
+
+/** Move an open pop-out onto another screen when the Window Management API allows it. */
+export async function moveToOtherScreen(popup: Window, opener: Window = window): Promise<boolean> {
+  const getDetails = (opener as unknown as { getScreenDetails?: () => Promise<ScreenDetailsLike> }).getScreenDetails;
+  if (typeof getDetails !== "function") return false;
+  try {
+    const details = await getDetails.call(opener);
+    const target = pickOtherScreen(details.screens, details.currentScreen);
+    if (!target || popup.closed) return false;
+    const p = placeOnScreen(target);
+    popup.moveTo(p.left, p.top);
+    popup.resizeTo(p.width, p.height);
+    return true;
+  } catch {
+    // Permission denied or API refused: the synchronous guess stands. Not an
+    // error the reviewer must see - the window is open either way.
+    return false;
+  }
+}
+
+/**
+ * Open (or re-attach to) the pop-out window and prepare its document: title,
+ * dark background, a clean body to portal into. Returns null when the popup
+ * blocker refused it.
+ */
+export function openPopoutWindow(opener: Window = window, reattachOnly = false): Window | null {
+  let popup: Window | null = null;
+  try {
+    popup = reattachOnly
+      ? // Empty URL + known name = reuse the window a previous page opened,
+        // without navigating it (journey page hops keep the same window).
+        opener.open("", POPOUT_WINDOW_NAME)
+      : opener.open("", POPOUT_WINDOW_NAME, featuresFor(guessPlacement(opener)));
+  } catch {
+    popup = null;
+  }
+  if (!popup) return null;
+  const d = popup.document;
+  // A re-attach that created a brand-new blank window means there was no
+  // previous pop-out (it was closed); a full-size stray window would be worse
+  // than docking, so close it and report "not attached".
+  if (reattachOnly && !d.getElementById("qar-popout-root")) {
+    const fresh = d.body && d.body.childElementCount === 0 && !d.title;
+    if (fresh && popup.innerWidth > POPOUT_WIDTH * 2) {
+      popup.close();
+      return null;
+    }
+  }
+  d.title = "QA review";
+  if (d.body) {
+    d.body.innerHTML = "";
+    d.body.style.margin = "0";
+    d.body.style.background = "#10121c";
+    const root = d.createElement("div");
+    root.id = "qar-popout-root";
+    d.body.appendChild(root);
+  }
+  return popup;
+}
+
+export function readPopoutPref(): boolean {
+  try {
+    return typeof sessionStorage !== "undefined" && sessionStorage.getItem(POPOUT_PREF_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writePopoutPref(on: boolean): void {
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    if (on) sessionStorage.setItem(POPOUT_PREF_KEY, "1");
+    else sessionStorage.removeItem(POPOUT_PREF_KEY);
+  } catch {
+    /* storage blocked: preference just does not survive the page hop */
+  }
+}

@@ -203,12 +203,16 @@ mark.qar-subhl{background:color-mix(in srgb, var(--qar-accent, #ffde4d) 40%, tra
 
 const STYLE_ID = "qa-review-styles";
 
-/** Inject the overlay stylesheet once per document. */
-export function ensureQAStyles(): void {
-  if (typeof document === "undefined") return;
-  if (document.getElementById(STYLE_ID)) return;
-  const el = document.createElement("style");
+/**
+ * Inject the overlay stylesheet once per document. Takes the target document so
+ * the pop-out window (0.3.14) gets the same stylesheet as the host page.
+ */
+export function ensureQAStyles(doc?: Document): void {
+  const d = doc ?? (typeof document === "undefined" ? undefined : document);
+  if (!d) return;
+  if (d.getElementById(STYLE_ID)) return;
+  const el = d.createElement("style");
   el.id = STYLE_ID;
   el.textContent = QA_STYLES;
-  document.head.appendChild(el);
+  d.head.appendChild(el);
 }

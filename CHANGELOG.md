@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- POP-OUT PANEL: a new header button moves the review card into its own
+  browser window, so it can sit on a second screen while the page under
+  review keeps the full first screen. The spotlight and word highlights stay
+  on the page; approve, reject, notes, navigation and keyboard shortcuts all
+  work from the pop-out. Placement: the window opens just right of the current
+  browser window (the neighbouring screen on an extended desktop), then, in
+  Chromium with the Window Management permission, moves onto a screen other
+  than the current one. Closing the window, or the dock button in it, brings
+  the panel back into the page; minimize docks first. In a journey the
+  pop-out survives page hops: the next page re-attaches to the same window.
+  A blocked popup leaves the panel docked. Fix riding along: keyboard
+  shortcuts now ignore typing in an `<input>` too, and the textarea check no
+  longer uses `instanceof` (fails across windows). `ensureQAStyles` takes an
+  optional target document.
+
 ## 0.3.13 - 2026-10-07
 
 - JOURNEY-WIDE TOTALS: in a cross-page journey the footer and the finish card
