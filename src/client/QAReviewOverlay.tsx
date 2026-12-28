@@ -29,6 +29,13 @@
 // - CODENAMES: every item gets a stable two-word codename + "Copy ref".
 // - MINIMIZE BUBBLE: the panel collapses to a draggable floating bubble
 //   (mouse + touch); tapping it restores the panel.
+// - 0.4.0: the panel is PLACED beside the highlight (over its emptiest part
+//   when it must overlap) and the panel + bubble keep clear of the page's own
+//   floaters; an outside click minimizes and is swallowed (an overlay); a
+//   ghost shows where it minimized to; right-click the arrows to jump to the
+//   start/end and back; arrows work from an empty note; drag from any empty
+//   area; reviewer-created TOPICS; two NOT-ALTERED states (pending fix pass vs
+//   still unchanged after one); the pop-out wears the page's styles.
 
 import * as React from "react";
 import { createPortal } from "react-dom";
@@ -50,6 +57,7 @@ import {
   PanelLeftClose,
   Smartphone,
   ClipboardCheck,
+  Plus,
 } from "lucide-react";
 import type { QAReviewItem, QAResult, QATheme, QAVerdict, QASubmission } from "./types.js";
 import { isTaskItem } from "./types.js";
@@ -94,15 +102,45 @@ import {
 import { codenameFor, formatQARef } from "../shared/codename.js";
 import { ensureQAStyles } from "./styles.js";
 import {
+  mirrorHostStyles,
   moveToOtherScreen,
   openPopoutWindow,
   readPopoutPref,
   writePopoutPref,
 } from "./popout.js";
+import {
+  collectContentBoxes,
+  collectFloaterBoxes,
+  panelCanStay,
+  placeBubble,
+  placePanel,
+  type Box,
+} from "./placement.js";
+import {
+  arrowNavigation,
+  canStartPanelDrag,
+  classifyOutsidePointer,
+  dragFactsFor,
+  estimateTooltipSize,
+  fieldText,
+  isOverlayChrome,
+  isTextField,
+  tooltipPlacement,
+} from "./interaction.js";
+import { applyJump, jumpMenuOptions } from "./jump.js";
+import { notAlteredState } from "./alteration.js";
+import { buildAnchorSelector, newTopicId, topicItem, topicItemsFromMap } from "./topics.js";
+import { flyGhost, prefersReducedMotion, pulse } from "./motion.js";
+import { EMPTY_TOPIC_DRAFT, TopicComposer, type TopicDraft } from "./TopicComposer.js";
 
 const RING = 8; // px padding of the spotlight around the target
 const CARD_W = 340;
 const CARD_H = 544;
+const BUBBLE_SIZE = 52;
+/** Consecutive identical rect frames that count as "the scroll has settled". */
+const SETTLE_FRAMES = 6;
+/** Undo-stack entry marking the CREATION of a topic (undo removes the topic). */
+const TOPIC_CREATED = "\u0000topic-created:";
 const DEFAULT_STATE_URL = "/api/qa/state";
 /** Pointer movement below this (px) counts as a click, not a drag. */
 const CLICK_DRAG_THRESHOLD_PX = 6;
@@ -250,9 +288,79 @@ export interface QAReviewOverlayProps {
    * current journey position.
    */
   journey?: QAJourneyConfig;
+  /**
+   * Extra floaters the panel and the minimized bubble must not cover (0.4.0),
+   * e.g. `['[data-testid="chat-button"]', '[data-testid="chat-panel"]']`.
+   * Visible `position: fixed` elements are detected automatically; list here
+   * anything the scan cannot see as a floater (or to be explicit).
+   */
+  avoidSelectors?: string[];
 }
 
 type Rect = { top: number; left: number; width: number; height: number };
+
+function boxOf(el: Element): Box {
+  const r = el.getBoundingClientRect();
+  return { left: r.left, top: r.top, width: r.width, height: r.height };
+}
+
+function viewportOf(win: Window): { width: number; height: number } {
+  const de = win.document.documentElement;
+  return { width: de.clientWidth || win.innerWidth, height: de.clientHeight || win.innerHeight };
+}
+
+/**
+ * Insert `ref` into a textarea at its caret (or append), and put the caret
+ * after it. Shared by the item note and the new-topic note.
+ */
+function insertAtCaret(
+  ta: HTMLTextAreaElement | null,
+  current: string,
+  ref: string,
+  set: (v: string) => void,
+): string {
+  if (!ta) {
+    const nv = current + ref;
+    set(nv);
+    return nv;
+  }
+  const s = ta.selectionStart ?? current.length;
+  const nv = current.slice(0, s) + ref + current.slice(s);
+  set(nv);
+  requestAnimationFrame(() => {
+    ta.focus();
+    const p = s + ref.length;
+    ta.setSelectionRange(p, p);
+  });
+  return nv;
+}
+
+/**
+ * After an outside click was turned into "minimize", the rest of that gesture
+ * (mousedown / mouseup / click) must not reach the page either: the click is
+ * dispatched AFTER pointerdown, so swallowing pointerdown alone lets it
+ * through. One-shot, removed right after the gesture's pointerup.
+ */
+function swallowRestOfGesture(doc: Document): void {
+  const win = doc.defaultView;
+  if (!win) return;
+  const kill = (e: Event) => {
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+  };
+  const types = ["mousedown", "mouseup", "click", "dblclick"] as const;
+  const cleanup = () => {
+    for (const t of types) win.removeEventListener(t, kill, true);
+    win.removeEventListener("pointerup", onUp, true);
+    win.removeEventListener("pointercancel", onUp, true);
+  };
+  const onUp = () => win.setTimeout(cleanup, 0);
+  for (const t of types) win.addEventListener(t, kill, true);
+  win.addEventListener("pointerup", onUp, true);
+  win.addEventListener("pointercancel", onUp, true);
+  win.setTimeout(cleanup, 3000); // safety net: never leave the page deaf
+}
 type SaveState = { status: "idle" | "saving" | "ok" | "error"; message?: string };
 type XY = { x: number; y: number };
 
@@ -296,6 +404,7 @@ export function QAReviewOverlay({
   storageKey,
   theme,
   journey,
+  avoidSelectors,
 }: QAReviewOverlayProps) {
   // Stable per-target store. storageKey is captured on first render by design.
   const storageKeyRef = React.useRef(storageKey);
@@ -362,6 +471,39 @@ export function QAReviewOverlay({
   // POP-OUT (0.3.14): the review card lives in its own window (other screen by
   // default); spotlight + highlights stay on this page. null = docked.
   const [popout, setPopout] = React.useState<Window | null>(null);
+  // 0.4.0 - reviewer-created topics (ledger rows carrying their own title).
+  const [topicItems, setTopicItems] = React.useState<QAReviewItem[]>([]);
+  const [composing, setComposing] = React.useState(false);
+  const [draft, setDraft] = React.useState<TopicDraft>(EMPTY_TOPIC_DRAFT);
+  const draftNoteRef = React.useRef<HTMLTextAreaElement>(null);
+  // 0.4.0 - when each standing verdict was given + the round-handled marker
+  // (the two NOT-ALTERED states).
+  const [verdictAts, setVerdictAts] = React.useState<Record<string, string>>({});
+  const [roundHandledAt, setRoundHandledAt] = React.useState<string | null>(null);
+  // 0.4.0 - automatic panel placement next to the highlight (pos = a manual
+  // drag, which wins until the next item) and the bubble's computed dock.
+  const [autoPos, setAutoPos] = React.useState<XY | null>(null);
+  const [bubbleAuto, setBubbleAuto] = React.useState<XY | null>(null);
+  const pointerInCardRef = React.useRef(false);
+  const pendingPlaceRef = React.useRef<XY | null>(null);
+  const avoidRef = React.useRef(avoidSelectors);
+  avoidRef.current = avoidSelectors;
+  // 0.4.0 - jump menu on the arrows + the one saved jump-from position.
+  const [jumpMark, setJumpMark] = React.useState<number | null>(null);
+  const [jumpMenu, setJumpMenu] = React.useState<"prev" | "next" | null>(null);
+  // 0.4.0 - minimize/restore motion: the box the ghost flies FROM.
+  const flyFromRef = React.useRef<Box | null>(null);
+  // Selector of what is spotlighted now (the current item, or the anchor of a
+  // topic being composed) - read by native listeners.
+  const spotSelectorRef = React.useRef<string | undefined>(undefined);
+
+  // Page items first, then the reviewer's own topics (never a duplicate id).
+  const allItems = React.useMemo(() => {
+    if (!topicItems.length) return items;
+    const own = new Set(items.map((i) => i.id));
+    return [...items, ...topicItems.filter((t) => !own.has(t.id))];
+  }, [items, topicItems]);
+  const topicIds = React.useMemo(() => new Set(topicItems.map((t) => t.id)), [topicItems]);
 
   const journeyIdx = journey ? journeyIndex(journey.pages, target) : -1;
   const inJourney = !!journey && journeyIdx >= 0;
@@ -421,37 +563,83 @@ export function QAReviewOverlay({
   // bubble; switching back restores. Manual minimize/restore wins until the
   // next switch (see nextMinimized). Only CHANGE events apply - the initial
   // viewport never force-minimizes.
+  // Where the bubble docks right now: bottom-left unless another floater is
+  // there (0.4.0). Computed at minimize time so the very first bubble frame
+  // (and the fly-in animation) already lands on the free spot.
+  const computeBubbleDock = React.useCallback(
+    (): XY => {
+      const p = placeBubble({
+        viewport: viewportOf(window),
+        size: BUBBLE_SIZE,
+        obstacles: collectFloaterBoxes(document, avoidRef.current ?? []),
+      });
+      return { x: p.left, y: p.top };
+    },
+    [],
+  );
+
+  /** Collapse to the bubble, remembering where the panel was (for the fly-in). */
+  const collapse = React.useCallback(() => {
+    const card = cardRef.current;
+    flyFromRef.current = card && card.ownerDocument === document ? boxOf(card) : null;
+    setBubbleAuto(computeBubbleDock());
+    setMinimized(true);
+  }, [computeBubbleDock]);
+
+  /** Restore from the bubble, remembering where the bubble was (for the fly-out). */
+  const restore = React.useCallback(() => {
+    flyFromRef.current = bubbleRef.current ? boxOf(bubbleRef.current) : null;
+    setMinimized(false);
+  }, []);
+
   React.useEffect(() => {
     if (typeof window.matchMedia !== "function") return; // older embedders / test DOMs
     const mq = window.matchMedia(`(max-width: ${AUTO_BUBBLE_MAX_WIDTH_PX}px)`);
-    const onChange = (e: MediaQueryListEvent) =>
-      setMinimized((m) => nextMinimized(m, { type: "viewport", mobile: e.matches }));
+    const onChange = (e: MediaQueryListEvent) => {
+      if (nextMinimized(false, { type: "viewport", mobile: e.matches })) collapse();
+      else restore();
+    };
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
-  }, []);
+  }, [collapse, restore]);
 
-  // OUTSIDE TAP TO MINIMIZE (mobile only): pixel-hunting for the small
-  // minimize button is real friction on a phone, so a tap anywhere outside
-  // the card collapses it to the bubble - same result as the button, far
-  // cheaper to hit. Scoped to mobile width: on desktop a stray click outside
-  // a small floating panel is much more likely incidental than intentional.
-  // Capture phase + native listener so it fires ahead of (and regardless of)
-  // any stopPropagation on the underlying page, and a pointerdown that starts
-  // INSIDE the card (e.g. dragging the header) is excluded by the contains()
-  // check, so dragging is unaffected.
+  // OUTSIDE CLICK MINIMIZES, AND IS SWALLOWED (0.4.0; mobile-only since
+  // 0.3.10). Arty, 2026-12-28: a click outside both the highlight and the
+  // panel "should just trigger minimization ... and should not go through. It
+  // should treat it as an overlay in this sense." Clicks on the highlighted
+  // element still reach it (that is what is under review). Capture phase +
+  // native listener so it runs before the page's own handlers. Off while
+  // picking an element (the picker owns page clicks then) and while popped
+  // out (there is no panel on this page to protect).
   React.useEffect(() => {
-    if (typeof window.matchMedia !== "function") return;
-    if (!active || finished || minimized || mobilePreview || popout) return;
+    if (!active || finished || minimized || mobilePreview || popout || picking) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (!window.matchMedia(`(max-width: ${AUTO_BUBBLE_MAX_WIDTH_PX}px)`).matches) return;
       const target = e.target as Node | null;
-      if (cardRef.current && target && !cardRef.current.contains(target)) {
-        setMinimized(true);
-      }
+      const sel = spotSelectorRef.current;
+      const hl = sel ? document.querySelector(sel) : null;
+      const r = hl ? hl.getBoundingClientRect() : null;
+      const verdict = classifyOutsidePointer({
+        button: typeof e.button === "number" ? e.button : 0,
+        pointerType: e.pointerType ?? "",
+        insideChrome: isOverlayChrome(target),
+        insideHighlightElement: !!(hl && target && hl.contains(target)),
+        x: e.clientX,
+        y: e.clientY,
+        highlight: r ? { left: r.left - RING, top: r.top - RING, width: r.width + RING * 2, height: r.height + RING * 2 } : null,
+        contentWidth: document.documentElement.clientWidth,
+        contentHeight: document.documentElement.clientHeight,
+      });
+      if (verdict === "pass") return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      swallowRestOfGesture(document);
+      setJumpMenu(null);
+      collapse();
     };
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
-  }, [active, finished, minimized, mobilePreview, popout]);
+  }, [active, finished, minimized, mobilePreview, popout, picking, collapse]);
 
   // POP-OUT handlers. popOut runs inside the click (popup blockers need the
   // user gesture), then corrects the placement onto another screen async.
@@ -459,6 +647,7 @@ export function QAReviewOverlay({
     const w = openPopoutWindow(window);
     if (!w) return; // blocked: stay docked, nothing else changes
     ensureQAStyles(w.document);
+    mirrorHostStyles(w.document, document);
     setMinimized(false);
     setPopout(w);
     writePopoutPref(true);
@@ -482,6 +671,7 @@ export function QAReviewOverlay({
       return;
     }
     ensureQAStyles(w.document);
+    mirrorHostStyles(w.document, document);
     setPopout(w);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
@@ -535,10 +725,15 @@ export function QAReviewOverlay({
       const parts: Record<string, QADevice[]> = {};
       const storedFps: Record<string, string> = {};
       const revs: Record<string, RevisitInfo> = {};
+      const ats: Record<string, string> = {};
+      // Reviewer-created topics live in the same ledger (0.4.0).
+      const topics = topicItemsFromMap(map).filter((t) => !items.some((i) => i.id === t.id));
+      const every = [...items, ...topics];
       for (const [id, v] of Object.entries(map)) {
         if (v.fp) storedFps[id] = v.fp;
+        if (v.verdict && v.verdictAt) ats[id] = v.verdictAt;
         if (v.verdict) {
-          const it = items.find((i) => i.id === id);
+          const it = every.find((i) => i.id === id);
           restored[id] = { id, title: it?.title ?? id, verdict: v.verdict, note: v.note, variant: v.variant };
         } else {
           if (v.approvedDevices?.length) parts[id] = approvedDevicesOf(v);
@@ -552,7 +747,9 @@ export function QAReviewOverlay({
       setPartials(parts);
       setFps(storedFps);
       setRevisits(revs);
-      const rIds = items
+      setVerdictAts(ats);
+      setTopicItems(topics);
+      const rIds = every
         .filter((i) => !isFullyApproved(map[i.id], requiredDevices(i)))
         .map((i) => i.id);
       setRoundIds(rIds);
@@ -567,6 +764,7 @@ export function QAReviewOverlay({
       const server = await store.serverLoad();
       if (cancelled || !server) return;
       store.save(server); // refresh the local cache from the durable source
+      setRoundHandledAt(store.roundHandledAt);
       apply(server);
     })();
 
@@ -580,18 +778,24 @@ export function QAReviewOverlay({
   // The frozen round, resolved to items in page order.
   const roundItems = React.useMemo(() => {
     const set = new Set(roundIds);
-    return items.filter((i) => set.has(i.id));
-  }, [items, roundIds]);
+    return allItems.filter((i) => set.has(i.id));
+  }, [allItems, roundIds]);
   const roundTotal = roundItems.length;
   const current = roundItems[index] as QAReviewItem | undefined;
   const currentIsTask = !!current && isTaskItem(current);
+  const currentItemId = current?.id;
+  // What the spotlight is on: the current item, or - while composing a new
+  // topic - the element picked as its anchor (0.4.0).
+  const anchorSelector = composing && draft.selector ? draft.selector : undefined;
+  const spotSelector = anchorSelector ?? current?.selector;
+  spotSelectorRef.current = spotSelector;
 
   // Track the target element's rect: scroll it into view when the step changes,
   // then keep the spotlight glued to it on scroll/resize. Task items (no
   // selector) render as a centered card over a full-page dim instead.
   React.useEffect(() => {
-    if (!active || finished || minimized || mobilePreview || !current) return;
-    const el = current.selector ? document.querySelector<HTMLElement>(current.selector) : null;
+    if (!active || finished || minimized || mobilePreview || !currentItemId) return;
+    const el = spotSelector ? document.querySelector<HTMLElement>(spotSelector) : null;
     if (!el) {
       const clear = requestAnimationFrame(() => setRect(null));
       return () => cancelAnimationFrame(clear);
@@ -605,7 +809,153 @@ export function QAReviewOverlay({
     };
     raf = requestAnimationFrame(measure);
     return () => cancelAnimationFrame(raf);
-  }, [active, finished, minimized, mobilePreview, current, index]);
+  }, [active, finished, minimized, mobilePreview, currentItemId, spotSelector, index]);
+
+  // PANEL PLACEMENT (0.4.0): next to the highlight, not on it. Placed at once
+  // the first time, then re-checked when the scroll-into-view has SETTLED
+  // (SETTLE_FRAMES identical rects) - and it only moves when it now covers
+  // the highlight or a floater, so it does not hop on every item. A move is
+  // deferred while the pointer is on the card (a button must not slide away
+  // from under a cursor that is clicking it repeatedly). A manual drag wins.
+  const settleRef = React.useRef<{ key: string; frames: number; last: Rect | null; pending: boolean }>({
+    key: "",
+    frames: 0,
+    last: null,
+    pending: false,
+  });
+  const placeKey = `${currentItemId ?? ""}|${spotSelector ?? ""}`;
+  React.useLayoutEffect(() => {
+    if (!active || finished || minimized || mobilePreview || popout || !spotSelector || pos || !rect) return;
+    const st = settleRef.current;
+    const same =
+      !!st.last &&
+      st.last.top === rect.top &&
+      st.last.left === rect.left &&
+      st.last.width === rect.width &&
+      st.last.height === rect.height;
+    st.last = rect;
+    const place = (allowStay: boolean) => {
+      const vp = viewportOf(window);
+      const target: Box = {
+        left: rect.left - RING,
+        top: rect.top - RING,
+        width: rect.width + RING * 2,
+        height: rect.height + RING * 2,
+      };
+      const obstacles = collectFloaterBoxes(document, avoidRef.current ?? []);
+      // Judge the spot the panel is HEADED to (not its mid-glide DOM box).
+      const here = autoPos ? { left: autoPos.x, top: autoPos.y, width: CARD_W, height: CARD_H } : null;
+      if (allowStay && here && panelCanStay(here, target, obstacles, vp)) return;
+      const el = document.querySelector(spotSelector);
+      const p = placePanel({
+        viewport: vp,
+        panel: { width: CARD_W, height: Math.min(CARD_H, Math.max(0, vp.height - 32)) },
+        target,
+        contentBoxes: el ? collectContentBoxes(el) : undefined,
+        obstacles,
+      });
+      const nextPos = { x: p.left, y: p.top };
+      if (autoPos && autoPos.x === nextPos.x && autoPos.y === nextPos.y) return;
+      if (autoPos && pointerInCardRef.current) {
+        pendingPlaceRef.current = nextPos;
+        return;
+      }
+      setAutoPos(nextPos);
+    };
+    if (st.key !== placeKey) {
+      st.key = placeKey;
+      st.frames = 0;
+      st.pending = true;
+      if (!autoPos) place(false); // first appearance: place immediately
+      return;
+    }
+    if (!st.pending) return;
+    st.frames = same ? st.frames + 1 : 0;
+    if (st.frames < SETTLE_FRAMES) return;
+    st.pending = false;
+    place(true);
+  }, [rect, placeKey, active, finished, minimized, mobilePreview, popout, spotSelector, pos, autoPos]);
+
+  // The very first placement is a jump, not a glide (no slide in from the
+  // corner on page load); the card stays invisible until it is placed, with a
+  // short fallback so a missing anchor never hides it.
+  const [glide, setGlide] = React.useState(false);
+  React.useEffect(() => {
+    if (!autoPos || glide) return;
+    const raf = requestAnimationFrame(() => setGlide(true));
+    return () => cancelAnimationFrame(raf);
+  }, [autoPos, glide]);
+  const [revealFallback, setRevealFallback] = React.useState(false);
+  React.useEffect(() => {
+    if (!active) return;
+    const t = window.setTimeout(() => setRevealFallback(true), 400);
+    return () => window.clearTimeout(t);
+  }, [active]);
+
+  // A resize re-checks the placement once the layout settles again.
+  React.useEffect(() => {
+    const onResize = () => {
+      settleRef.current.pending = true;
+      settleRef.current.frames = 0;
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Next item: a manual drag position becomes the new baseline (it stays put
+  // unless it now covers the highlight), and an open jump menu closes.
+  React.useEffect(() => {
+    setJumpMenu(null);
+    if (pos) {
+      setAutoPos(pos);
+      setPos(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [index]);
+
+  // MINIMIZE / RESTORE MOTION (0.4.0): a ghost flies from the panel into the
+  // bubble (and back), so the eye follows where it went; reduced motion gets
+  // a pulse of the bubble instead.
+  const prevMinimizedRef = React.useRef(minimized);
+  React.useLayoutEffect(() => {
+    const was = prevMinimizedRef.current;
+    prevMinimizedRef.current = minimized;
+    if (was === minimized) return;
+    const from = flyFromRef.current;
+    flyFromRef.current = null;
+    const reduce = prefersReducedMotion(window);
+    if (minimized) {
+      const b = bubbleRef.current;
+      if (!b) return;
+      if (from && !reduce) flyGhost(document, from, boxOf(b), true);
+      pulse(b);
+    } else {
+      const c = cardRef.current;
+      if (c && from && !reduce && c.ownerDocument === document) flyGhost(document, from, boxOf(c), false);
+    }
+  }, [minimized]);
+
+  // TOOLTIPS STAY INSIDE THEIR WINDOW (0.4.0): on hover, measure the control
+  // and flip its tooltip below / anchor it to an edge when it would clip.
+  React.useEffect(() => {
+    if (!active) return;
+    const onOver = (e: Event) => {
+      const t = e.target as Element | null;
+      const el = t && typeof t.closest === "function" ? t.closest("[data-qatip]") : null;
+      if (!el || !el.closest(".qar-theme")) return;
+      const win = el.ownerDocument.defaultView;
+      if (!win) return;
+      const p = tooltipPlacement(boxOf(el), viewportOf(win), estimateTooltipSize(el.getAttribute("data-qatip") ?? ""));
+      el.setAttribute("data-qatip-v", p.vertical);
+      el.setAttribute("data-qatip-h", p.align);
+    };
+    const docs: Document[] = [document];
+    if (popout && !popout.closed) docs.push(popout.document);
+    for (const d of docs) d.addEventListener("mouseover", onOver, true);
+    return () => {
+      for (const d of docs) d.removeEventListener("mouseover", onOver, true);
+    };
+  }, [active, popout]);
 
   // SYSTEM-COMPUTED live fingerprint of the current item (drives the
   // NOT-ALTERED badge - never an agent's claim).
@@ -640,13 +990,23 @@ export function QAReviewOverlay({
     if (currentId) setNote(storedNote ?? "");
   }, [index, currentId, storedNote]);
 
-  // Drag the panel by its header (pointer events: mouse + touch).
+  // Drag the panel (pointer events: mouse + touch). Since 0.4.0 from ANY
+  // empty area of the card, not only the header - see canStartPanelDrag.
   const onCardDragStart = usePointerDrag(
     React.useCallback(() => {
       const r = cardRef.current?.getBoundingClientRect();
       return { x: r?.left ?? 16, y: r?.top ?? 24 };
     }, []),
     setPos,
+  );
+  const onCardPointerDown = React.useCallback(
+    (e: React.PointerEvent) => {
+      const t = e.target as Element | null;
+      if (!t || typeof t.closest !== "function") return;
+      if (!canStartPanelDrag(dragFactsFor(t, e.clientX, e.clientY, e.pointerType || "mouse"))) return;
+      onCardDragStart(e);
+    },
+    [onCardDragStart],
   );
 
   // Drag the bubble anywhere; a plain tap/click restores the panel.
@@ -656,7 +1016,7 @@ export function QAReviewOverlay({
       return { x: r?.left ?? 16, y: r?.top ?? 24 };
     }, []),
     setBubblePos,
-    React.useCallback(() => setMinimized(false), []),
+    restore,
   );
 
   // Element-picker: while picking, a click on the page (outside the panel)
@@ -667,22 +1027,24 @@ export function QAReviewOverlay({
     if (!picking) return;
     const pick = (e: MouseEvent, exitAfter: boolean) => {
       const el = e.target as HTMLElement | null;
-      if (!el || cardRef.current?.contains(el)) return; // ignore the panel itself
+      // ignore the panel itself (and any other overlay chrome)
+      if (!el || cardRef.current?.contains(el) || isOverlayChrome(el)) return;
       e.preventDefault();
       e.stopPropagation();
       const ref = pickedElementRef(describePickedElement(el));
-      const ta = noteRef.current;
-      if (ta) {
-        const s = ta.selectionStart ?? note.length;
-        const nv = note.slice(0, s) + ref + note.slice(s);
-        setNote(nv);
-        requestAnimationFrame(() => {
-          ta.focus();
-          const p = s + ref.length;
-          ta.setSelectionRange(p, p);
-        });
+      if (composing) {
+        // NEW TOPIC (0.4.0): the reference goes into the topic's note AND the
+        // first picked element becomes its highlighted anchor. Existing items
+        // keep the old behaviour (reference text only) - their anchors are
+        // the page's, never the picker's.
+        insertAtCaret(draftNoteRef.current, draft.note, ref, (v) => setDraft((d) => ({ ...d, note: v })));
+        if (!draft.selector) {
+          const sel = buildAnchorSelector(el);
+          if (sel) setDraft((d) => ({ ...d, selector: sel, anchorLabel: ref.trim() }));
+        }
       } else {
-        setNote((n) => n + ref);
+        const nv = insertAtCaret(noteRef.current, note, ref, setNote);
+        if (current) store.persistNoteDebounced(current.id, nv);
       }
       if (exitAfter) setPicking(false);
     };
@@ -697,9 +1059,9 @@ export function QAReviewOverlay({
       document.removeEventListener("click", onClick, true);
       document.removeEventListener("contextmenu", onContextMenu, true);
     };
-  }, [picking, note]);
+  }, [picking, note, composing, draft.note, draft.selector, current, store]);
 
-  const total = items.length;
+  const total = allItems.length;
 
   const advance = React.useCallback(() => {
     // Advance within the FROZEN round (denominator stays fixed). The decided
@@ -811,7 +1173,28 @@ export function QAReviewOverlay({
   const undo = React.useCallback(() => {
     setUndoStack((stack) => {
       if (!stack.length) return stack;
-      const id = stack[stack.length - 1];
+      const top = stack[stack.length - 1];
+      if (top.startsWith(TOPIC_CREATED)) {
+        // Undo a topic's CREATION: the topic goes away entirely (0.4.0).
+        const id = top.slice(TOPIC_CREATED.length);
+        const drop = <T,>(prev: Record<string, T>) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        };
+        setTopicItems((prev) => prev.filter((t) => t.id !== id));
+        setRoundIds((prev) => prev.filter((r) => r !== id));
+        setResults(drop);
+        setSessionVerdicts(drop);
+        setFps(drop);
+        store.removeTopic(id);
+        const remaining = roundItems.filter((i) => i.id !== id).length;
+        setIndex((i) => Math.min(i, Math.max(0, remaining - 1)));
+        setFinished(false);
+        return stack.slice(0, -1);
+      }
+      const id = top;
       setResults((prev) => {
         keepNoteRef.current = prev[id]?.note ?? ""; // Undo keeps the typed note
         const next = { ...prev };
@@ -863,8 +1246,73 @@ export function QAReviewOverlay({
   // Minimizing a popped-out panel docks it first: the bubble lives on the page.
   const minimize = React.useCallback(() => {
     dockBack();
-    setMinimized(true);
-  }, [dockBack]);
+    setJumpMenu(null);
+    collapse();
+  }, [dockBack, collapse]);
+
+  // JUMP MENU (0.4.0): right-click an arrow -> start / end / back to where
+  // you jumped from. The saved spot only changes on a start/end jump.
+  const runJump = React.useCallback(
+    (action: "start" | "end" | "return") => {
+      const r = applyJump(action, { index, mark: jumpMark }, Math.max(0, roundTotal - 1));
+      setJumpMark(r.mark);
+      setJumpMenu(null);
+      setIndex(r.index);
+    },
+    [index, jumpMark, roundTotal],
+  );
+
+  // An open jump menu closes on any press outside it.
+  React.useEffect(() => {
+    if (!jumpMenu) return;
+    const docs: Document[] = [document];
+    if (popout && !popout.closed) docs.push(popout.document);
+    const onDown = (e: Event) => {
+      const t = e.target as Element | null;
+      if (t && typeof t.closest === "function" && t.closest(".qar-jump-menu")) return;
+      setJumpMenu(null);
+    };
+    for (const d of docs) d.addEventListener("pointerdown", onDown, true);
+    return () => {
+      for (const d of docs) d.removeEventListener("pointerdown", onDown, true);
+    };
+  }, [jumpMenu, popout]);
+
+  // NEW TOPIC (0.4.0).
+  const startCompose = React.useCallback(() => {
+    setPicking(false);
+    setJumpMenu(null);
+    setDraft(EMPTY_TOPIC_DRAFT);
+    setComposing(true);
+  }, []);
+  const cancelCompose = React.useCallback(() => {
+    setPicking(false);
+    setComposing(false);
+    setDraft(EMPTY_TOPIC_DRAFT);
+  }, []);
+  const saveTopic = React.useCallback(() => {
+    const title = draft.title.trim().slice(0, 200);
+    if (!title) return;
+    const id = newTopicId();
+    const selector = draft.selector ?? undefined;
+    const item = topicItem(id, { title, selector });
+    const note = draft.note.trim() || undefined;
+    const fp = itemFingerprint(item, document) ?? undefined;
+    const verdict = draft.verdict ?? undefined;
+    store.persist(id, { topic: { title, selector }, note, fp, ...(verdict ? { verdict } : null) });
+    setTopicItems((prev) => [...prev, item]);
+    // It joins this round at the end, so it can be revisited with the arrows.
+    setRoundIds((prev) => [...prev, id]);
+    if (fp) setFps((prev) => ({ ...prev, [id]: fp }));
+    if (verdict) {
+      setResults((prev) => ({ ...prev, [id]: { id, title, verdict, note } }));
+      setSessionVerdicts((prev) => ({ ...prev, [id]: verdict }));
+    }
+    setUndoStack((s) => [...s, `${TOPIC_CREATED}${id}`]);
+    setPicking(false);
+    setComposing(false);
+    setDraft(EMPTY_TOPIC_DRAFT);
+  }, [draft, store]);
 
   // Round over: the finish panel shows on the page, so the pop-out closes -
   // unless a journey hop is about to load the next page, which re-attaches it.
@@ -907,13 +1355,35 @@ export function QAReviewOverlay({
     const onKey = (e: KeyboardEvent) => {
       // tagName, not instanceof: a textarea in the pop-out window belongs to
       // another realm and fails `instanceof HTMLTextAreaElement` (0.3.14).
-      const tag = (e.target as Element | null)?.tagName;
-      if (tag === "TEXTAREA" || tag === "INPUT") return;
+      const t = e.target as Element | null;
+      const inField = isTextField(t);
+      if (jumpMenu && e.key === "Escape") {
+        setJumpMenu(null);
+        return;
+      }
+      if (composing) {
+        if (e.key === "Escape") cancelCompose();
+        return; // the topic form owns the keyboard
+      }
+      // Arrows also work from an EMPTY note field (0.4.0); with text in it
+      // they move the caret as usual.
+      const nav = arrowNavigation({
+        key: e.key,
+        inField,
+        fieldValue: inField && t ? fieldText(t) : "",
+        modified: e.altKey || e.ctrlKey || e.metaKey || e.shiftKey,
+        isComposing: e.isComposing === true,
+      });
+      if (nav) {
+        if (inField) e.preventDefault();
+        if (nav === "prev") prev();
+        else next();
+        return;
+      }
+      if (inField) return;
       if (e.key === "a" || e.key === "A") {
         if (hintDevice) approveDevice(hintDevice);
       } else if (e.key === "r" || e.key === "R") reject();
-      else if (e.key === "ArrowRight") next();
-      else if (e.key === "ArrowLeft") prev();
       else if (e.key === "u" || e.key === "U" || ((e.key === "z" || e.key === "Z") && (e.ctrlKey || e.metaKey))) undo();
       else if (e.key === "m" || e.key === "M") minimize();
       else if (e.key === "Escape") exit();
@@ -924,7 +1394,23 @@ export function QAReviewOverlay({
       window.removeEventListener("keydown", onKey);
       popout?.removeEventListener("keydown", onKey);
     };
-  }, [active, finished, minimized, reject, approveDevice, hintDevice, next, prev, exit, undo, popout, minimize]);
+  }, [
+    active,
+    finished,
+    minimized,
+    reject,
+    approveDevice,
+    hintDevice,
+    next,
+    prev,
+    exit,
+    undo,
+    popout,
+    minimize,
+    composing,
+    cancelCompose,
+    jumpMenu,
+  ]);
 
   // Live NAVIGATION count of the current page (unverdicted = untouched this
   // run; rejects/partials are handled - see 0.3.2).
@@ -1003,9 +1489,12 @@ export function QAReviewOverlay({
   }, [finished, active, inJourney]);
 
   const buildPayload = React.useCallback((): QASubmission => {
-    const merged = items.map(
-      (it) => results[it.id] ?? { id: it.id, title: it.title, verdict: "skipped" as const },
-    );
+    // Reviewer-created topics ride along, flagged, so an agent reading the
+    // session snapshot sees them next to the page items (0.4.0).
+    const merged = allItems.map((it) => {
+      const base = results[it.id] ?? { id: it.id, title: it.title, verdict: "skipped" as const };
+      return topicIds.has(it.id) ? { ...base, custom: true, ...(it.selector ? { selector: it.selector } : null) } : base;
+    });
     const approved = merged.filter((r) => r.verdict === "approve").length;
     const rejected = merged.filter((r) => r.verdict === "reject").length;
     return {
@@ -1013,10 +1502,10 @@ export function QAReviewOverlay({
       reviewer: undefined,
       approved,
       rejected,
-      total: items.length,
+      total: allItems.length,
       results: merged,
     };
-  }, [items, results, target]);
+  }, [allItems, topicIds, results, target]);
 
   const copyResults = React.useCallback(() => {
     const json = JSON.stringify(buildPayload().results, null, 2);
@@ -1265,9 +1754,10 @@ export function QAReviewOverlay({
 
   /* ---------------------------- minimized bubble ---------------------------- */
   if (minimized) {
-    const bubbleStyle: React.CSSProperties = bubblePos
-      ? { top: bubblePos.y, left: bubblePos.x }
-      : { bottom: 24, left: 24 }; // 0.3.6: dock LEFT by default (still draggable)
+    // 0.3.6: dock LEFT by default (still draggable); 0.4.0: clear of the
+    // page's own floaters (computed at minimize time, see computeBubbleDock).
+    const dock = bubblePos ?? bubbleAuto ?? computeBubbleDock();
+    const bubbleStyle: React.CSSProperties = { top: dock.y, left: dock.x };
     return createPortal(
       <div
         ref={bubbleRef}
@@ -1286,7 +1776,8 @@ export function QAReviewOverlay({
   }
 
   const existing = results[current.id]?.verdict;
-  const approvedCount = items.filter((it) => results[it.id]?.verdict === "approve").length;
+  const approvedCount = allItems.filter((it) => results[it.id]?.verdict === "approve").length;
+  const isTopic = topicIds.has(current.id);
   // Decided-this-round = verdicts recorded in THIS run (not hydrated history).
   const decidedInRound = Object.keys(sessionVerdicts).length;
   const hasNext = index < roundTotal - 1 || inJourney;
@@ -1301,6 +1792,19 @@ export function QAReviewOverlay({
       : null;
   // Re-queue context card block ("Back for review: ...", prior verdict).
   const revisitDisplay = describeRevisit(currentRevisit, fpStatus);
+  // The two NOT-ALTERED states (0.4.0): waiting for a fix pass vs still
+  // unchanged after one. Deterministic - see alteration.ts.
+  const naState = notAlteredState({
+    fpStatus,
+    verdict: existing,
+    prevVerdict: currentRevisit?.prevVerdict,
+    requeued: !!currentRevisit,
+    verdictAt: verdictAts[current.id],
+    roundHandledAt,
+    decidedThisSession: !!sessionVerdicts[current.id],
+  });
+  const rejectionNote = currentRevisit ? currentRevisit.prevNote : results[current.id]?.note;
+  const lastIndex = Math.max(0, roundTotal - 1);
   const partialApproved = currentApproved.filter((d) => currentRequired.includes(d));
   const multiDevice = currentRequired.length > 1;
 
@@ -1345,7 +1849,7 @@ export function QAReviewOverlay({
 
       {/* Spotlight: a box-shadow-spread dim over everything except the target.
           Task items get a plain full-page dim (no spotlight hole). */}
-      {mobilePreview ? null : rect && !currentIsTask ? (
+      {mobilePreview ? null : rect && spotSelector ? (
         <div
           aria-hidden
           className="qar-theme qar-spotlight"
@@ -1365,8 +1869,19 @@ export function QAReviewOverlay({
       {wrapCard(
       <div
         ref={cardRef}
-        className="qar-theme qar-card"
+        className={`qar-theme qar-card${!popoutRoot && !pos && autoPos && glide ? " qar-card-auto" : ""}`}
         data-qar-popped={popoutRoot ? "" : undefined}
+        data-qar-placed={!popoutRoot && !pos && autoPos && spotSelector ? "auto" : undefined}
+        onPointerDown={popoutRoot ? undefined : onCardPointerDown}
+        onPointerEnter={() => {
+          pointerInCardRef.current = true;
+        }}
+        onPointerLeave={() => {
+          pointerInCardRef.current = false;
+          const pending = pendingPlaceRef.current;
+          pendingPlaceRef.current = null;
+          if (pending && !pos) setAutoPos(pending);
+        }}
         style={{
           ...themeStyle,
           ...(popoutRoot
@@ -1374,19 +1889,18 @@ export function QAReviewOverlay({
             : {
                 ...(pos
                   ? { top: pos.y, left: pos.x }
-                  : currentIsTask
-                    ? { top: "50%", left: "50%", transform: "translate(-50%, -50%)" }
-                    : { top: 24, left: 16 }),
+                  : spotSelector && autoPos
+                    ? { top: autoPos.y, left: autoPos.x }
+                    : currentIsTask
+                      ? { top: "50%", left: "50%", transform: "translate(-50%, -50%)" }
+                      : { top: 24, left: 16 }),
+                ...(!pos && spotSelector && !autoPos && !revealFallback ? { visibility: "hidden" as const } : null),
                 width: CARD_W,
                 height: CARD_H,
               }),
         }}
       >
-        <div
-          className="qar-card-header"
-          onPointerDown={popoutRoot ? undefined : onCardDragStart}
-          style={{ cursor: popoutRoot ? "default" : "move" }}
-        >
+        <div className="qar-card-header" style={{ cursor: popoutRoot ? "default" : "move" }}>
           <span
             className="qar-counter"
             data-qatip={`Position in this page's review round${
@@ -1495,8 +2009,30 @@ export function QAReviewOverlay({
                 ? `Copy ref (${refBuffer.length} collected)`
                 : "Copy ref"}
           </button>
+          {!composing && (
+            <button
+              type="button"
+              onClick={startCompose}
+              className="qar-pick-btn qar-topic-btn"
+              data-qatip="Add a topic: write your own feedback item. Anchoring it to an element is optional."
+            >
+              <Plus size={12} /> Topic
+            </button>
+          )}
         </div>
 
+        {composing ? (
+          <TopicComposer
+            draft={draft}
+            onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))}
+            picking={picking}
+            onTogglePick={() => setPicking((p) => !p)}
+            onSave={saveTopic}
+            onCancel={cancelCompose}
+            noteRef={draftNoteRef}
+          />
+        ) : (
+        <>
         {/* Scrollable middle so the card keeps a STATIC height; the note field
             stretches to fill the space above the action buttons. */}
         <div className="qar-card-body">
@@ -1506,6 +2042,11 @@ export function QAReviewOverlay({
             </p>
           )}
 
+          {isTopic && (
+            <span className="qar-topic-badge" data-qatip="A topic you created yourself">
+              Your topic
+            </span>
+          )}
           <h3 className="qar-item-title">{current.title}</h3>
           {current.sub && (
             <div className="qar-item-sub">
@@ -1537,29 +2078,33 @@ export function QAReviewOverlay({
               ↻ {revisitDisplay.headline}
             </p>
           )}
-          {revisitDisplay?.notAltered && (
-            <p
-              className="qar-fp-unchanged"
-              data-qatip="The content hash equals the hash recorded at your rejection - it was not altered"
-            >
-              ⚠ NOT ALTERED since your rejection
-              {currentRevisit?.prevNote && <small>Your rejection note: {currentRevisit.prevNote}</small>}
-            </p>
-          )}
-          {revisitDisplay?.prior && !revisitDisplay.notAltered && (
+          {revisitDisplay?.prior && !naState && (
             <p className="qar-revisit-prior" data-qatip="Your verdict before this item was re-queued">
               {revisitDisplay.prior}
             </p>
           )}
 
-          {/* NOT-ALTERED poka-yoke (system-computed, never an agent's claim). */}
-          {!revisitDisplay && fpStatus === "unchanged" && (
+          {/* NOT-ALTERED poka-yoke (system-computed, never an agent's claim),
+              in two states since 0.4.0: still unchanged AFTER a fix pass
+              (alarm) vs no fix pass yet since your rejection (waiting). */}
+          {naState === "still-unaltered" && (
             <p
               className="qar-fp-unchanged"
-              data-qatip="The content hash equals the hash recorded when you rejected this item - it was not altered"
+              data-qar-na="still-unaltered"
+              data-qatip="A fix pass ran after your rejection (the item was re-queued, or the round was marked handled), and the content hash still equals the one recorded at your rejection"
             >
-              ⚠ NOT ALTERED since your rejection
-              {results[current.id]?.note && <small>Your rejection note: {results[current.id]!.note}</small>}
+              ⚠ STILL NOT ALTERED after a fix round
+              {rejectionNote && <small>Your rejection note: {rejectionNote}</small>}
+            </p>
+          )}
+          {naState === "pending-sweep" && (
+            <p
+              className="qar-fp-pending"
+              data-qar-na="pending-sweep"
+              data-qatip="No fix pass has run since your rejection yet - the content is unchanged because nobody has worked on it"
+            >
+              ⏳ Not worked on yet: unchanged since your rejection, waiting for the fix pass
+              {rejectionNote && <small>Your rejection note: {rejectionNote}</small>}
             </p>
           )}
           {!revisitDisplay && fpStatus === "changed" && (
@@ -1571,7 +2116,7 @@ export function QAReviewOverlay({
             </p>
           )}
 
-          {existing && fpStatus !== "unchanged" && (
+          {existing && !naState && (
             <p className={`qar-recorded ${existing === "approve" ? "qar-recorded-approve" : "qar-recorded-reject"}`}>
               Recorded: {existing}
             </p>
@@ -1646,15 +2191,36 @@ export function QAReviewOverlay({
         </div>
 
         <div className="qar-actions">
+          {jumpMenu && (
+            <div className={`qar-jump-menu qar-jump-${jumpMenu}`} role="menu" aria-label="Jump">
+              {jumpMenuOptions(jumpMenu, index, lastIndex, jumpMark).map((o) => (
+                <button
+                  key={o.action}
+                  type="button"
+                  role="menuitem"
+                  className="qar-jump-item"
+                  disabled={o.disabled}
+                  onClick={() => runJump(o.action)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+          )}
           <button
             type="button"
             onClick={prev}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setJumpMenu((m) => (m === "prev" ? null : "prev"));
+            }}
             disabled={!hasPrev}
             aria-label="Previous item"
+            aria-haspopup="menu"
             data-qatip={
               index === 0 && prevJourneyPage
                 ? `Back to ${prevJourneyPage.label ?? prevJourneyPage.path}`
-                : "Previous item (←)"
+                : "Previous item (←). Right-click: go to start"
             }
             className="qar-nav-btn"
           >
@@ -1693,12 +2259,17 @@ export function QAReviewOverlay({
           <button
             type="button"
             onClick={next}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setJumpMenu((m) => (m === "next" ? null : "next"));
+            }}
             disabled={!hasNext}
             aria-label="Next item"
+            aria-haspopup="menu"
             data-qatip={
               index >= roundTotal - 1 && inJourney
                 ? "Finish this page and continue the journey (→)"
-                : "Next item (→)"
+                : "Next item (→). Right-click: go to end"
             }
             className="qar-nav-btn"
           >
@@ -1723,6 +2294,8 @@ export function QAReviewOverlay({
             )}
           </span>
         </div>
+        </>
+        )}
       </div>,
       )}
     </>,

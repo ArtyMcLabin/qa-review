@@ -14,6 +14,7 @@
 // by deleting just its verdict (server: `verdict: null`).
 
 import type { QAVerdict } from "./types.js";
+import type { QATopicInfo } from "./topics.js";
 
 export interface PersistedVerdict {
   verdict?: QAVerdict;
@@ -29,6 +30,13 @@ export interface PersistedVerdict {
   revisitReason?: string;
   /** Verdict in effect before the invalidation (read-only here). */
   prevVerdict?: string;
+  /** When the standing verdict was given, ISO (server-set; read-only here). */
+  verdictAt?: string;
+  /**
+   * Present on a REVIEWER-CREATED topic (0.4.0): its own title and optional
+   * anchor selector. Rows without it are the page's own items.
+   */
+  topic?: QATopicInfo;
 }
 
 /** item id -> persisted verdict/variant/note. */
@@ -38,6 +46,19 @@ export type VerdictMap = Record<string, PersistedVerdict>;
 export interface PendingOp {
   itemId: string;
   patch: PersistedVerdict | null;
+  /** With `patch: null`: remove a reviewer-created topic entirely (0.4.0). */
+  deleteTopic?: boolean;
+}
+
+/**
+ * Clear the verdict of one local entry. A topic row keeps its topic, note and
+ * fingerprint (clearing a verdict must not delete the topic itself); a page
+ * item's entry goes away entirely, as before.
+ */
+function clearVerdictEntry(map: VerdictMap, id: string): void {
+  const e = map[id];
+  if (e?.topic) map[id] = { topic: e.topic, note: e.note, fp: e.fp };
+  else delete map[id];
 }
 
 export interface QAStoreOptions {
@@ -74,6 +95,12 @@ export class QAStore {
   private readonly pendingKey: string;
   private readonly noteDebounceMs: number;
   private flushing = false;
+  /**
+   * When an agent last marked this target's round handled (ISO), from the
+   * latest server read; null when never or unknown. Drives the two
+   * NOT-ALTERED states (0.4.0).
+   */
+  roundHandledAt: string | null = null;
   private noteTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(opts: QAStoreOptions) {
@@ -118,7 +145,7 @@ export class QAStore {
   removeLocal(id: string): void {
     if (!hasStorage()) return;
     const map = this.load();
-    delete map[id];
+    clearVerdictEntry(map, id);
     this.save(map);
   }
 
@@ -152,7 +179,12 @@ export class QAStore {
     try {
       const body =
         op.patch === null
-          ? { target: this.target, itemId: op.itemId, verdict: null }
+          ? {
+              target: this.target,
+              itemId: op.itemId,
+              verdict: null,
+              ...(op.deleteTopic ? { deleteTopic: true } : null),
+            }
           : { target: this.target, itemId: op.itemId, ...op.patch };
       const r = await fetch(this.stateUrl, {
         method: "POST",
@@ -240,6 +272,20 @@ export class QAStore {
     this.enqueue({ itemId: id, patch: null });
   }
 
+  /**
+   * Remove a reviewer-created topic entirely (undo of its creation), locally
+   * AND on the server.
+   */
+  removeTopic(id: string): void {
+    this.cancelPendingNote(id);
+    if (hasStorage()) {
+      const map = this.load();
+      delete map[id];
+      this.save(map);
+    }
+    this.enqueue({ itemId: id, patch: null, deleteTopic: true });
+  }
+
   /* ------------------------------ server read ------------------------------- */
 
   /**
@@ -255,8 +301,11 @@ export class QAStore {
         cache: "no-store",
       });
       if (r.ok) {
-        const d = (await r.json()) as { ok?: boolean; verdicts?: VerdictMap };
-        if (d?.ok && d.verdicts) map = d.verdicts;
+        const d = (await r.json()) as { ok?: boolean; verdicts?: VerdictMap; roundHandledAt?: string | null };
+        if (d?.ok && d.verdicts) {
+          map = d.verdicts;
+          this.roundHandledAt = typeof d.roundHandledAt === "string" ? d.roundHandledAt : null;
+        }
       }
     } catch {
       map = null;
@@ -264,8 +313,10 @@ export class QAStore {
     if (!map) return null;
     // Replay unflushed local ops on top - local intent wins until delivered.
     for (const op of this.pendingOps()) {
-      if (op.patch === null) delete map[op.itemId];
-      else map[op.itemId] = { ...map[op.itemId], ...op.patch };
+      if (op.patch === null) {
+        if (op.deleteTopic) delete map[op.itemId];
+        else clearVerdictEntry(map, op.itemId);
+      } else map[op.itemId] = { ...map[op.itemId], ...op.patch };
     }
     return map;
   }

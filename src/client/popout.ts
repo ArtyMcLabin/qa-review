@@ -143,6 +143,71 @@ export function openPopoutWindow(opener: Window = window, reattachOnly = false):
   return popup;
 }
 
+const MIRROR_ATTR = "data-qar-mirrored";
+
+/**
+ * Give the pop-out window the host page's look (0.4.0). Arty, 2026-12-28: the
+ * pop-out "is lacking the CSS styling or something. It looks like an
+ * old-school website instead of using the same design." The overlay's own
+ * stylesheet was there; what was missing is everything the in-page panel
+ * INHERITS from the page - its font (a blank window defaults to a serif), the
+ * page's resets, @font-face rules, and the theme variables set on <html>.
+ *
+ * So: copy every stylesheet of the host (link + style, absolute URLs), the
+ * <html>/<body> classes and inline style (theme vars, dark mode, next/font
+ * classes), and pin the computed font, colour and size on the pop-out body as
+ * a floor. Idempotent: earlier copies are replaced, not stacked.
+ */
+export function mirrorHostStyles(target: Document, host: Document): void {
+  try {
+    target.querySelectorAll(`[${MIRROR_ATTR}]`).forEach((n) => n.remove());
+    const head = target.head;
+    if (!head) return;
+    host.querySelectorAll('link[rel~="stylesheet"], style').forEach((node) => {
+      if (node.id === "qa-review-styles") return; // ensureQAStyles injects ours
+      const clone = target.importNode(node, true) as HTMLElement;
+      if (node.tagName === "LINK") {
+        const href = (node as HTMLLinkElement).href;
+        if (href) clone.setAttribute("href", href);
+      }
+      clone.setAttribute(MIRROR_ATTR, "");
+      head.appendChild(clone);
+    });
+
+    const hostHtml = host.documentElement;
+    const html = target.documentElement;
+    if (hostHtml.className) html.className = hostHtml.className;
+    const htmlStyle = hostHtml.getAttribute("style");
+    if (htmlStyle) html.setAttribute("style", htmlStyle);
+    for (const a of ["lang", "dir", "data-theme"]) {
+      const v = hostHtml.getAttribute(a);
+      if (v) html.setAttribute(a, v);
+    }
+
+    const body = target.body;
+    const hostBody = host.body;
+    if (body && hostBody) {
+      if (hostBody.className) body.className = hostBody.className;
+      const cs = host.defaultView?.getComputedStyle(hostBody);
+      if (cs) {
+        if (cs.fontFamily) body.style.fontFamily = cs.fontFamily;
+        if (cs.fontSize) body.style.fontSize = cs.fontSize;
+        if (cs.lineHeight) body.style.lineHeight = cs.lineHeight;
+        if (cs.color) body.style.color = cs.color;
+        const smoothing = cs.getPropertyValue("-webkit-font-smoothing");
+        if (smoothing) body.style.setProperty("-webkit-font-smoothing", smoothing);
+      }
+      const scheme = host.defaultView?.getComputedStyle(hostHtml).colorScheme;
+      if (scheme) html.style.colorScheme = scheme;
+      // Ours wins over any page background the copied classes bring along.
+      body.style.margin = "0";
+      body.style.background = "#10121c";
+    }
+  } catch {
+    /* a cross-origin stylesheet or a closed window: the panel still works unstyled-by-page */
+  }
+}
+
 export function readPopoutPref(): boolean {
   try {
     return typeof sessionStorage !== "undefined" && sessionStorage.getItem(POPOUT_PREF_KEY) === "1";

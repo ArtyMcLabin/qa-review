@@ -70,7 +70,7 @@ function pointerDownOn(el: Element): void {
   el.dispatchEvent(new Event("pointerdown", { bubbles: true, cancelable: true }));
 }
 
-describe("outside tap to minimize (mobile only)", () => {
+describe("outside tap to minimize", () => {
   it("minimizes on an outside tap at mobile width", async () => {
     await renderOverlay();
     expect(document.querySelector(".qar-card")).toBeTruthy();
@@ -84,7 +84,12 @@ describe("outside tap to minimize (mobile only)", () => {
     expect(document.querySelector(".qar-bubble")).toBeTruthy();
   });
 
-  it("does NOT minimize on an outside tap at desktop width", async () => {
+  // 0.4.0 reversed this: Arty, 2026-12-28 - a click outside the highlight and
+  // the panel "should just trigger minimization ... and should not go
+  // through. It should treat it as an overlay in this sense." So it now
+  // minimizes at desktop width too (the swallowing is covered in
+  // overlay040.test.tsx).
+  it("minimizes on an outside tap at desktop width too (0.4.0)", async () => {
     await renderOverlay();
     matches = false; // desktop width
 
@@ -92,6 +97,15 @@ describe("outside tap to minimize (mobile only)", () => {
       pointerDownOn(document.body);
     });
 
+    expect(document.querySelector(".qar-card")).toBeFalsy();
+    expect(document.querySelector(".qar-bubble")).toBeTruthy();
+  });
+
+  it("does NOT minimize on a tap on the highlighted element", async () => {
+    await renderOverlay();
+    await act(async () => {
+      pointerDownOn(document.getElementById("a")!);
+    });
     expect(document.querySelector(".qar-card")).toBeTruthy();
     expect(document.querySelector(".qar-bubble")).toBeFalsy();
   });

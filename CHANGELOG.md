@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.4.0 - 2026-12-28
+
+Nine items from one review session. New
+prop: `avoidSelectors`. Everything else is automatic and additive; the
+Postgres store migrates itself (migration 4).
+
+1. OUTSIDE CLICK = OVERLAY, AND FLOATERS RESPECT EACH OTHER: a click outside
+   both the highlighted element and the panel now minimizes the panel and is
+   swallowed (pointerdown, mousedown/up and the click never reach the page),
+   at every viewport width (it was a mobile-only minimize that let the click
+   through). Clicks on the highlighted element still go through; "Pick
+   element" mode is unaffected; a popped-out panel is unaffected. The
+   minimized bubble and the panel avoid the page's own floaters: visible
+   `position: fixed` elements are detected automatically, and the new
+   `avoidSelectors` prop names any others (e.g. a chat button). The bubble
+   still prefers bottom-left and moves just beside a floater sitting there.
+2. PANEL PLACED BESIDE THE HIGHLIGHT: below, above, right or left of the
+   highlighted element without overlapping it (below/above aligned to its
+   right edge); when every side overlaps, the panel sits over the EMPTIEST
+   part of the element (measured from its text runs, images and controls),
+   preferring the right. Between items it stays put unless it would now cover
+   the new highlight or a floater, and it never moves from under a pointer
+   that is on it (it moves once the pointer leaves). A manual drag wins for
+   the current item and becomes the new resting spot. Pure function
+   `placePanel` (+ `placeBubble`, `panelCanStay`) exported and unit-tested.
+3. POP-OUT LOOKS LIKE THE PAGE; TOOLTIPS STAY ON SCREEN: the pop-out window
+   now receives the page's stylesheets (absolute URLs), `<html>`/`<body>`
+   classes and inline theme variables, and the page's computed font, so it is
+   no longer a serif "old-school" page (`mirrorHostStyles`, idempotent).
+   Tooltips measure themselves on hover and flip BELOW their control near the
+   top of the window, or anchor to the control's edge near a side, in the
+   page and in the pop-out.
+4. MINIMIZE SHOWS WHERE IT WENT: a ghost outline flies from the panel into
+   the bubble (and back on restore), and the bubble pulses on arrival. With
+   `prefers-reduced-motion` only the pulse plays.
+5. REVIEWER-CREATED TOPICS: "+ Topic" in the card opens a form (title, note,
+   optional verdict). "Pick element" there drops a reference into the note
+   AND anchors the topic to the first picked element (removable chip); for
+   existing items the button is unchanged. Topics are ledger rows with a
+   `topic: { title, selector?, createdAt, createdBy }` field, persisted
+   through the same state endpoint, returned by `GET` state, appended after
+   the page items in the round (badge "Your topic"), and included in session
+   snapshots flagged `custom: true` with their `selector`. Undo of a creation
+   removes the topic (`verdict: null, deleteTopic: true`); clearing a topic's
+   verdict keeps the topic. Existing rows and consumers passing `items` are
+   untouched.
+6. JUMP MENU + STEADY ARROWS: right-click Prev for "Go to start", Next for
+   "Go to end"; after a jump the opposite arrow also offers "Go back to the
+   previous jump". Exactly one saved position, set only when jumping from a
+   position that is neither the start nor the end; single steps never change
+   it; returning consumes it (`jumpMenuOptions`, `applyJump`). The arrow
+   buttons have a fixed 36px box and the action row and footer a fixed
+   height, so they no longer shift or resize between items.
+7. TWO NOT-ALTERED STATES, decided deterministically from ledger timestamps
+   (`notAlteredState`): "STILL NOT ALTERED after a fix round" when, after the
+   rejection, the item was re-queued with a reason or the target was marked
+   handled (new `POST { target, roundHandled: true }`, returned as
+   `roundHandledAt`) later than the rejection's new `verdictAt`; otherwise
+   "Not worked on yet" (grey, dashed). A verdict given in the current sitting
+   shows no badge. Existing rows get `verdictAt` backfilled from their last
+   write.
+8. ARROWS FROM AN EMPTY NOTE: ←/→ navigate items while the focus is in an
+   empty note field; with text in it they move the caret. Modified arrows
+   (Alt+← is browser Back) and IME composition never navigate.
+9. DRAG FROM ANY EMPTY AREA: the panel drags from any part of the card that
+   is not text, a button, link, field or other control (and not a scrollbar);
+   the header stays draggable over its text. Touch drags stay header-only so
+   the card body still scrolls under a finger.
+
+Storage contract (additive, optional): `VerdictPatch.topic`,
+`StoredVerdict.verdictAt` / `.topic`, `deleteTopic?`, `markRoundHandled?`,
+`getRoundHandledAt?`. Fix riding along: a reference picked into an existing
+item's note is now saved to the ledger like typed text.
+
 ## 0.3.14 - 2026-12-23
 
 - NOTE SURVIVES A VARIANT PICK: on an item with variations, picking another

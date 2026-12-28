@@ -68,6 +68,10 @@ export interface QAResult {
   note?: string;
   /** Chosen variant (1-based) when the item had variations. */
   variant?: number;
+  /** True for a reviewer-created topic (0.4.0). */
+  custom?: boolean;
+  /** A topic's anchor selector, when it has one (0.4.0). */
+  selector?: string;
 }
 
 /** Session-snapshot payload POSTed to the submit endpoint. */
@@ -79,7 +83,9 @@ export interface QASubmission {
   approved: number;
   rejected: number;
   total: number;
-  results: Array<QAResult | { id: string; title: string; verdict: "skipped" }>;
+  results: Array<
+    QAResult | { id: string; title: string; verdict: "skipped"; custom?: boolean; selector?: string }
+  >;
 }
 
 /** Theme hooks for the overlay chrome. Any CSS color value (vars included). */

@@ -199,6 +199,69 @@ mark.qar-subhl{background:color-mix(in srgb, var(--qar-accent, #ffde4d) 40%, tra
   justify-content:center;width:28px;height:28px;border-radius:9999px;border:1px solid ${mix(60)};
   background:${PANEL};color:${ACCENT};}
 .qar-preview-close:hover{filter:brightness(1.2);}
+
+/* ---- 0.4.0: tooltips stay inside their window (flip below near the top,
+   edge-anchor near the sides; attributes set on hover by the overlay) ---- */
+.qar-theme [data-qatip][data-qatip-v="below"]:hover::after{bottom:auto;top:calc(100% + 6px);}
+.qar-theme [data-qatip][data-qatip-h="start"]:hover::after{left:0;right:auto;transform:none;}
+.qar-theme [data-qatip][data-qatip-h="end"]:hover::after{left:auto;right:0;transform:none;}
+
+/* ---- 0.4.0: fixed geometry for the controls you click repeatedly - the
+   arrows never resize or move between items ---- */
+.qar-card-header,.qar-ref-row{flex-shrink:0;}
+.qar-actions{position:relative;flex-shrink:0;height:36px;}
+.qar-nav-btn{flex:0 0 36px;min-width:36px;max-width:36px;padding:0;}
+.qar-reject-btn,.qar-approve-btn,.qar-approve-alt{min-width:0;height:36px;white-space:nowrap;overflow:hidden;}
+.qar-footer{flex-shrink:0;height:30px;flex-direction:column;align-items:stretch;justify-content:center;gap:2px;}
+.qar-footer > span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:13px;}
+
+/* ---- 0.4.0: panel placed next to the highlight glides between spots ---- */
+.qar-card.qar-card-auto{transition:top .25s ease,left .25s ease;}
+@media (prefers-reduced-motion: reduce){.qar-card.qar-card-auto{transition:none;}}
+
+/* ---- 0.4.0: jump menu on the arrows (right-click) ---- */
+.qar-jump-menu{position:absolute;bottom:calc(100% + 6px);z-index:5;min-width:210px;border-radius:8px;
+  border:1px solid #334155;background:#0b1020;padding:4px;box-shadow:0 8px 24px rgba(0,0,0,.5);}
+.qar-jump-menu.qar-jump-prev{left:0;}
+.qar-jump-menu.qar-jump-next{right:0;}
+.qar-jump-item{display:block;width:100%;border:none;background:none;border-radius:4px;padding:6px 8px;
+  text-align:left;font-size:12px;color:#e2e8f0;}
+.qar-jump-item:hover{background:#1e293b;}
+.qar-jump-item:disabled{opacity:.4;background:none;}
+
+/* ---- 0.4.0: the two NOT-ALTERED states ---- */
+.qar-fp-pending{margin:8px 0 0;border-radius:6px;border:1px dashed rgba(148,163,184,.7);
+  background:rgba(51,65,85,.35);padding:6px 8px;font-size:12px;font-weight:600;color:#cbd5e1;}
+.qar-fp-pending small{display:block;margin-top:4px;font-weight:400;color:#94a3b8;}
+
+/* ---- 0.4.0: minimize / restore motion ---- */
+.qar-fly-ghost{position:fixed;z-index:100002;pointer-events:none;border:2px solid ${ACCENT};
+  background:${mix(14)};box-shadow:0 0 30px -6px ${mix(60)};}
+@keyframes qar-pulse{0%{box-shadow:0 0 0 0 ${mix(75)};}70%{box-shadow:0 0 0 16px ${mix(0)};}100%{box-shadow:0 0 0 0 ${mix(0)};}}
+.qar-bubble.qar-pulse{animation:qar-pulse .6s ease-out 2;}
+
+/* ---- 0.4.0: reviewer-created topics ---- */
+.qar-topic-badge{display:inline-block;margin-bottom:4px;border-radius:4px;border:1px solid ${mix(45)};
+  padding:0 6px;font-size:10px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:${ACCENT};}
+.qar-topic-form{display:flex;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;text-align:left;}
+.qar-topic-heading{margin:0;font-size:14px;font-weight:700;color:#fff;}
+.qar-field-label{font-size:10px;color:#64748b;}
+.qar-topic-title{width:100%;border-radius:6px;border:1px solid #334155;background:${INPUT};padding:6px 8px;
+  font-size:12px;color:#e2e8f0;outline:none;font-family:inherit;}
+.qar-topic-title:focus{border-color:${mix(60)};}
+.qar-topic-form .qar-note-input{min-height:90px;}
+.qar-seg{display:flex;gap:4px;}
+.qar-seg button{flex:1;border-radius:6px;border:1px solid #334155;background:transparent;padding:4px 6px;
+  font-size:11px;color:#cbd5e1;}
+.qar-seg button.qar-on{border-color:${ACCENT};background:${mix(18)};color:${ACCENT};font-weight:700;}
+.qar-anchor-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;color:#94a3b8;}
+.qar-anchor-chip{display:inline-flex;align-items:center;gap:4px;max-width:100%;border-radius:9999px;
+  border:1px solid ${mix(45)};padding:1px 4px 1px 8px;color:${ACCENT};overflow:hidden;}
+.qar-anchor-chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.qar-anchor-chip button{display:inline-flex;border:none;background:none;padding:0;color:inherit;}
+.qar-topic-actions{display:flex;gap:8px;flex-shrink:0;}
+.qar-topic-actions button{flex:1;}
+.qar-topic-btn{margin-left:auto;}
 `;
 
 const STYLE_ID = "qa-review-styles";

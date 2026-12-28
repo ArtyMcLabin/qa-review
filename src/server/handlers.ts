@@ -11,6 +11,14 @@
 //        `revisitReason` the row is KEPT (prior verdict + note + fingerprint
 //        preserved, reason recorded) so the card can tell the reviewer WHY it
 //        is back; without a reason the row is deleted (undo).
+//   state POST { target, itemId, topic: {title, selector?}, verdict?, note? }
+//        -> create / update a REVIEWER-CREATED topic (0.4.0); it is returned by
+//           state GET under verdicts[itemId].topic like any other row
+//   state POST { target, itemId, verdict: null, deleteTopic: true }
+//        -> remove a topic entirely (plain `verdict: null` only clears its verdict)
+//   state POST { target, roundHandled: true }
+//        -> a working agent marks its fix pass over this target done (0.4.0);
+//           state GET returns it as `roundHandledAt`
 //   🚨 Deliberately NO reset-all operation: the ledger is never wiped in bulk.
 //   submit POST { target, results, ... }         -> insert one session snapshot
 //   sessions GET ?target=&limit=                 -> list recent session summaries
@@ -60,6 +68,7 @@ const MAX_KEY = 200;
 const MAX_TITLE = 500;
 const MAX_TEXT = 4000;
 const MAX_RESULTS = 200;
+const MAX_SELECTOR = 1000;
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -94,7 +103,8 @@ export function createQAReviewHandlers(opts: QAReviewHandlerOptions): QAReviewHa
         for (const [itemId, v] of Object.entries(verdicts)) {
           v.codename = codenameFor(target, itemId);
         }
-        return json({ ok: true, verdicts });
+        const roundHandledAt = storage.getRoundHandledAt ? await storage.getRoundHandledAt(site, target) : null;
+        return json({ ok: true, verdicts, roundHandledAt });
       } catch (e) {
         console.error("[qa-review/state] read failed:", e);
         return json({ ok: false, error: "Database read failed." }, 500);
@@ -114,6 +124,9 @@ export function createQAReviewHandlers(opts: QAReviewHandlerOptions): QAReviewHa
         fp?: string;
         approvedDevices?: unknown;
         revisitReason?: string;
+        topic?: unknown;
+        deleteTopic?: boolean;
+        roundHandled?: boolean;
       };
       try {
         body = await req.json();
@@ -122,6 +135,22 @@ export function createQAReviewHandlers(opts: QAReviewHandlerOptions): QAReviewHa
       }
       const target = typeof body.target === "string" ? body.target.slice(0, MAX_KEY) : "";
       const itemId = typeof body.itemId === "string" ? body.itemId.slice(0, MAX_KEY) : "";
+
+      // A working agent marks its fix pass over the whole target done (0.4.0).
+      if (body.roundHandled === true) {
+        if (!target) return json({ ok: false, error: "Missing target." }, 400);
+        if (!storage.markRoundHandled) {
+          return json({ ok: false, error: "This storage does not record round markers." }, 501);
+        }
+        try {
+          const roundHandledAt = await storage.markRoundHandled(site, target, user.reviewer ?? null);
+          return json({ ok: true, roundHandledAt });
+        } catch (e) {
+          console.error("[qa-review/state] round marker failed:", e);
+          return json({ ok: false, error: "Database write failed." }, 500);
+        }
+      }
+
       if (!target || !itemId) {
         return json({ ok: false, error: "Missing target or itemId." }, 400);
       }
@@ -131,6 +160,11 @@ export function createQAReviewHandlers(opts: QAReviewHandlerOptions): QAReviewHa
         // keeps the row with re-queue context (0.3.3); no reason = plain
         // delete (undo semantics).
         if (body.verdict === null) {
+          if (body.deleteTopic === true) {
+            if (storage.deleteTopic) await storage.deleteTopic(site, target, itemId);
+            else await storage.deleteState(site, target, itemId);
+            return json({ ok: true, deleted: itemId });
+          }
           const reason =
             typeof body.revisitReason === "string" ? body.revisitReason.trim().slice(0, 500) : "";
           if (reason) {
@@ -147,7 +181,15 @@ export function createQAReviewHandlers(opts: QAReviewHandlerOptions): QAReviewHa
           variant?: number | null;
           fp?: string | null;
           approvedDevices?: string[] | null;
+          topic?: { title: string; selector?: string | null; createdBy?: string | null };
         } = {};
+        if (body.topic !== undefined) {
+          const t = (body.topic ?? {}) as { title?: unknown; selector?: unknown };
+          const title = typeof t.title === "string" ? t.title.trim().slice(0, MAX_TITLE) : "";
+          if (!title) return json({ ok: false, error: "A topic needs a title." }, 400);
+          const selector = typeof t.selector === "string" ? t.selector.trim().slice(0, MAX_SELECTOR) : "";
+          patch.topic = { title, selector: selector || null, createdBy: user.reviewer ?? null };
+        }
         if (body.verdict !== undefined) {
           if (body.verdict !== "approve" && body.verdict !== "reject") {
             return json({ ok: false, error: "Invalid verdict." }, 400);
@@ -202,6 +244,8 @@ export function createQAReviewHandlers(opts: QAReviewHandlerOptions): QAReviewHa
           verdict: r.verdict === "approve" || r.verdict === "reject" ? r.verdict : ("skipped" as const),
           note: typeof r.note === "string" && r.note ? r.note.slice(0, MAX_TEXT) : undefined,
           variant: typeof r.variant === "number" ? r.variant : undefined,
+          custom: r.custom === true ? true : undefined,
+          selector: typeof r.selector === "string" && r.selector ? r.selector.slice(0, MAX_SELECTOR) : undefined,
         };
       });
 

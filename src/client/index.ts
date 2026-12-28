@@ -75,6 +75,39 @@ export {
   type CodenameEntry,
 } from "../shared/codename.js";
 export { ensureQAStyles } from "./styles.js";
+export { mirrorHostStyles } from "./popout.js";
+export {
+  placePanel,
+  placeBubble,
+  panelCanStay,
+  collectFloaterBoxes,
+  collectContentBoxes,
+  intersectArea,
+  type Box,
+  type PanelPlacement,
+  type PanelPlacementInput,
+  type BubblePlacementInput,
+} from "./placement.js";
+export {
+  classifyOutsidePointer,
+  canStartPanelDrag,
+  arrowNavigation,
+  tooltipPlacement,
+  type OutsidePointerFacts,
+  type DragStartFacts,
+  type ArrowKeyFacts,
+  type TooltipPlacement,
+} from "./interaction.js";
+export { jumpMenuOptions, applyJump, type JumpAction, type JumpMenuOption, type JumpState } from "./jump.js";
+export { notAlteredState, type NotAlteredState, type NotAlteredFacts } from "./alteration.js";
+export {
+  newTopicId,
+  topicItemsFromMap,
+  topicItem,
+  buildAnchorSelector,
+  TOPIC_ID_PREFIX,
+  type QATopicInfo,
+} from "./topics.js";
 export { isTaskItem } from "./types.js";
 export type {
   QAReviewItem,

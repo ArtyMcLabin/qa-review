@@ -21,6 +21,21 @@ export interface StoredVerdict {
   revisitReason?: string;
   /** Verdict that was in effect before the invalidation. */
   prevVerdict?: string;
+  /** When the standing verdict was given, ISO (0.4.0). */
+  verdictAt?: string;
+  /** Present on a reviewer-created topic (0.4.0). */
+  topic?: StoredTopic;
+}
+
+/** A reviewer-created topic: its own title and optional anchor (0.4.0). */
+export interface StoredTopic {
+  title: string;
+  /** CSS selector of the anchored element, when one was picked. */
+  selector?: string;
+  /** ISO creation time. */
+  createdAt?: string;
+  /** Reviewer who created it (from the auth result). */
+  createdBy?: string;
 }
 
 /** item id -> stored verdict. */
@@ -32,6 +47,11 @@ export interface VerdictPatch {
   variant?: number | null;
   fp?: string | null;
   approvedDevices?: string[] | null;
+  /**
+   * Create / retitle a reviewer-created topic (0.4.0). Storage adapters that
+   * ignore it keep working; the topic then simply is not persisted.
+   */
+  topic?: { title: string; selector?: string | null; createdBy?: string | null };
 }
 
 export interface SessionResultRow {
@@ -40,6 +60,10 @@ export interface SessionResultRow {
   verdict: "approve" | "reject" | "skipped";
   note?: string;
   variant?: number;
+  /** True for a reviewer-created topic (0.4.0). */
+  custom?: boolean;
+  /** The topic's anchor selector, when it has one. */
+  selector?: string;
 }
 
 export interface NewSession {
@@ -74,6 +98,20 @@ export interface QAReviewStorage {
    * why it is back. (Plain deleteState remains the no-context undo.)
    */
   invalidateState(site: string, target: string, itemId: string, revisitReason: string): Promise<void>;
+  /**
+   * Remove a reviewer-created topic row entirely (0.4.0, optional). Without
+   * it the handler falls back to deleteState.
+   */
+  deleteTopic?(site: string, target: string, itemId: string): Promise<void>;
+  /**
+   * Record that a working agent finished a fix pass over this target (0.4.0,
+   * optional). Returns the stored timestamp (ISO). Drives the two NOT-ALTERED
+   * states: a rejection older than this marker that is still unchanged is
+   * "still not altered after a round of work".
+   */
+  markRoundHandled?(site: string, target: string, handledBy: string | null): Promise<string>;
+  /** Latest round-handled marker for the target (ISO), null when none (0.4.0, optional). */
+  getRoundHandledAt?(site: string, target: string): Promise<string | null>;
   insertSession(site: string, session: NewSession): Promise<{ id: string }>;
   listSessions(site: string, target?: string, limit?: number): Promise<SessionSummary[]>;
 }
@@ -136,7 +174,31 @@ const MIGRATIONS: ReadonlyArray<{ id: number; ddl: string }> = [
       ALTER TABLE qa_review_state ADD COLUMN IF NOT EXISTS prev_verdict text;
     `,
   },
+  {
+    id: 4,
+    // 0.4.0: verdict timestamp + reviewer-created topics + round-handled marker.
+    // Existing verdicts get their row's last write as verdict time (the best
+    // deterministic value available for rows written before this column).
+    ddl: `
+      ALTER TABLE qa_review_state ADD COLUMN IF NOT EXISTS verdict_at timestamptz;
+      UPDATE qa_review_state SET verdict_at = updated_at WHERE verdict IS NOT NULL AND verdict_at IS NULL;
+      ALTER TABLE qa_review_state ADD COLUMN IF NOT EXISTS topic_title text;
+      ALTER TABLE qa_review_state ADD COLUMN IF NOT EXISTS topic_selector text;
+      ALTER TABLE qa_review_state ADD COLUMN IF NOT EXISTS topic_created_at timestamptz;
+      ALTER TABLE qa_review_state ADD COLUMN IF NOT EXISTS topic_created_by text;
+      CREATE TABLE IF NOT EXISTS qa_review_rounds (
+        site text NOT NULL,
+        target text NOT NULL,
+        handled_at timestamptz NOT NULL DEFAULT now(),
+        handled_by text,
+        PRIMARY KEY (site, target)
+      );
+    `,
+  },
 ];
+
+const iso = (d: Date | string | null | undefined): string | undefined =>
+  d == null ? undefined : d instanceof Date ? d.toISOString() : String(d);
 
 /** Arbitrary but stable advisory-lock key for provisioning. */
 const PROVISION_LOCK_KEY = 727_001_337;
@@ -225,9 +287,15 @@ export function createPostgresStorage(opts: PostgresStorageOptions = {}): QARevi
           approved_mobile: boolean | null;
           revisit_reason: string | null;
           prev_verdict: string | null;
+          verdict_at: Date | null;
+          topic_title: string | null;
+          topic_selector: string | null;
+          topic_created_at: Date | null;
+          topic_created_by: string | null;
         }[]
       >`
-        SELECT item_id, verdict, note, variant, fp, approved_pc, approved_mobile, revisit_reason, prev_verdict
+        SELECT item_id, verdict, note, variant, fp, approved_pc, approved_mobile, revisit_reason, prev_verdict,
+               verdict_at, topic_title, topic_selector, topic_created_at, topic_created_by
         FROM qa_review_state
         WHERE site = ${site} AND target = ${target}
       `;
@@ -245,6 +313,15 @@ export function createPostgresStorage(opts: PostgresStorageOptions = {}): QARevi
           approvedDevices: devices.length ? devices : undefined,
           revisitReason: r.revisit_reason ?? undefined,
           prevVerdict: r.prev_verdict ?? undefined,
+          verdictAt: r.verdict ? iso(r.verdict_at) : undefined,
+          topic: r.topic_title
+            ? {
+                title: r.topic_title,
+                selector: r.topic_selector ?? undefined,
+                createdAt: iso(r.topic_created_at),
+                createdBy: r.topic_created_by ?? undefined,
+              }
+            : undefined,
         };
       }
       return map;
@@ -265,9 +342,18 @@ export function createPostgresStorage(opts: PostgresStorageOptions = {}): QARevi
       const hasDevices = patch.approvedDevices !== undefined;
       const approvedPc = hasDevices ? (patch.approvedDevices?.includes("pc") ?? false) : null;
       const approvedMobile = hasDevices ? (patch.approvedDevices?.includes("mobile") ?? false) : null;
+      const hasTopic = !!patch.topic;
+      const topicTitle = patch.topic?.title ?? null;
+      const topicSelector = patch.topic?.selector ?? null;
+      const topicBy = patch.topic?.createdBy ?? null;
       await db`
-        INSERT INTO qa_review_state (site, target, item_id, verdict, note, variant, fp, approved_pc, approved_mobile, updated_at)
-        VALUES (${site}, ${target}, ${itemId}, ${verdict}, ${note}, ${variant}, ${fp}, ${approvedPc}, ${approvedMobile}, now())
+        INSERT INTO qa_review_state (site, target, item_id, verdict, note, variant, fp, approved_pc, approved_mobile,
+                                     verdict_at, topic_title, topic_selector, topic_created_at, topic_created_by, updated_at)
+        VALUES (${site}, ${target}, ${itemId}, ${verdict}, ${note}, ${variant}, ${fp}, ${approvedPc}, ${approvedMobile},
+                CASE WHEN ${hasVerdict} THEN now() ELSE NULL END,
+                ${topicTitle}, ${topicSelector},
+                CASE WHEN ${hasTopic} THEN now() ELSE NULL END,
+                ${topicBy}, now())
         ON CONFLICT (site, target, item_id) DO UPDATE SET
           verdict = CASE WHEN ${hasVerdict} THEN EXCLUDED.verdict ELSE qa_review_state.verdict END,
           note = CASE WHEN ${hasNote} THEN EXCLUDED.note ELSE qa_review_state.note END,
@@ -277,16 +363,56 @@ export function createPostgresStorage(opts: PostgresStorageOptions = {}): QARevi
           approved_mobile = CASE WHEN ${hasDevices} THEN EXCLUDED.approved_mobile ELSE qa_review_state.approved_mobile END,
           revisit_reason = CASE WHEN ${hasVerdict} THEN NULL ELSE qa_review_state.revisit_reason END,
           prev_verdict = CASE WHEN ${hasVerdict} THEN NULL ELSE qa_review_state.prev_verdict END,
+          verdict_at = CASE WHEN ${hasVerdict} THEN now() ELSE qa_review_state.verdict_at END,
+          topic_title = CASE WHEN ${hasTopic} THEN EXCLUDED.topic_title ELSE qa_review_state.topic_title END,
+          topic_selector = CASE WHEN ${hasTopic} THEN EXCLUDED.topic_selector ELSE qa_review_state.topic_selector END,
+          topic_created_at = CASE WHEN ${hasTopic}
+            THEN COALESCE(qa_review_state.topic_created_at, now()) ELSE qa_review_state.topic_created_at END,
+          topic_created_by = COALESCE(qa_review_state.topic_created_by, EXCLUDED.topic_created_by),
           updated_at = now()
       `;
     },
 
     async deleteState(site, target, itemId) {
       const db = await ready();
+      // A page item's row goes away (undo). A reviewer-created topic only loses
+      // its verdict: deleting the row would delete the topic itself (0.4.0).
+      await db`
+        DELETE FROM qa_review_state
+        WHERE site = ${site} AND target = ${target} AND item_id = ${itemId} AND topic_title IS NULL
+      `;
+      await db`
+        UPDATE qa_review_state
+        SET verdict = NULL, approved_pc = NULL, approved_mobile = NULL, verdict_at = NULL, updated_at = now()
+        WHERE site = ${site} AND target = ${target} AND item_id = ${itemId} AND topic_title IS NOT NULL
+      `;
+    },
+
+    async deleteTopic(site, target, itemId) {
+      const db = await ready();
       await db`
         DELETE FROM qa_review_state
         WHERE site = ${site} AND target = ${target} AND item_id = ${itemId}
       `;
+    },
+
+    async markRoundHandled(site, target, handledBy) {
+      const db = await ready();
+      const [row] = await db<{ handled_at: Date }[]>`
+        INSERT INTO qa_review_rounds (site, target, handled_at, handled_by)
+        VALUES (${site}, ${target}, now(), ${handledBy})
+        ON CONFLICT (site, target) DO UPDATE SET handled_at = now(), handled_by = EXCLUDED.handled_by
+        RETURNING handled_at
+      `;
+      return iso(row.handled_at) ?? new Date().toISOString();
+    },
+
+    async getRoundHandledAt(site, target) {
+      const db = await ready();
+      const rows = await db<{ handled_at: Date }[]>`
+        SELECT handled_at FROM qa_review_rounds WHERE site = ${site} AND target = ${target}
+      `;
+      return rows.length ? (iso(rows[0].handled_at) ?? null) : null;
     },
 
     async invalidateState(site, target, itemId, revisitReason) {

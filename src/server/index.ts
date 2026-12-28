@@ -10,6 +10,7 @@ export {
   type QAReviewStorage,
   type StoredVerdict,
   type StoredVerdictMap,
+  type StoredTopic,
   type VerdictPatch,
   type NewSession,
   type SessionResultRow,
