@@ -105,6 +105,7 @@ import {
   mirrorHostStyles,
   moveToOtherScreen,
   openPopoutWindow,
+  requestScreens,
   readPopoutPref,
   writePopoutPref,
 } from "./popout.js";
@@ -471,6 +472,10 @@ export function QAReviewOverlay({
   // POP-OUT (0.3.14): the review card lives in its own window (other screen by
   // default); spotlight + highlights stay on this page. null = docked.
   const [popout, setPopout] = React.useState<Window | null>(null);
+  // A second screen is connected but the window is not on it yet: the browser
+  // is still "asking" the reviewer, or it "refused". The panel says so instead
+  // of failing silently (0.4.1).
+  const [popoutHint, setPopoutHint] = React.useState<"asking" | "refused" | null>(null);
   // 0.4.0 - reviewer-created topics (ledger rows carrying their own title).
   const [topicItems, setTopicItems] = React.useState<QAReviewItem[]>([]);
   const [composing, setComposing] = React.useState(false);
@@ -644,6 +649,9 @@ export function QAReviewOverlay({
   // POP-OUT handlers. popOut runs inside the click (popup blockers need the
   // user gesture), then corrects the placement onto another screen async.
   const popOut = React.useCallback(() => {
+    // Asked BEFORE window.open: opening uses up the click the browser needs to
+    // show its permission prompt (popout.ts header).
+    const screens = requestScreens(window);
     const w = openPopoutWindow(window);
     if (!w) return; // blocked: stay docked, nothing else changes
     ensureQAStyles(w.document);
@@ -651,7 +659,13 @@ export function QAReviewOverlay({
     setMinimized(false);
     setPopout(w);
     writePopoutPref(true);
-    void moveToOtherScreen(w, window);
+    setPopoutHint(null);
+    // Already allowed = answered within milliseconds, so no hint flashes.
+    const asking = window.setTimeout(() => setPopoutHint("asking"), 500);
+    void moveToOtherScreen(w, screens, window).then((r) => {
+      window.clearTimeout(asking);
+      setPopoutHint(r === "refused" ? "refused" : null);
+    });
   }, []);
   const dockBack = React.useCallback(() => {
     setPopout((w) => {
@@ -2036,6 +2050,13 @@ export function QAReviewOverlay({
         {/* Scrollable middle so the card keeps a STATIC height; the note field
             stretches to fill the space above the action buttons. */}
         <div className="qar-card-body">
+          {popoutRoot && popoutHint && (
+            <p className="qar-popout-hint" data-qar-popout-hint={popoutHint}>
+              {popoutHint === "asking"
+                ? "Your browser is asking to see your screens (top of the page window). Choose Allow and this window moves to your other screen."
+                : "Your browser does not let this window open on your other screen. Drag it there, or allow Window management for this site (icon left of the address) and pop out again."}
+            </p>
+          )}
           {!rect && !currentIsTask && (
             <p className="qar-warn">
               Target not on this viewport ({current.selector}) - may be a mobile-only element.
@@ -2087,25 +2108,25 @@ export function QAReviewOverlay({
           {/* NOT-ALTERED poka-yoke (system-computed, never an agent's claim),
               in two states since 0.4.0: still unchanged AFTER a fix pass
               (alarm) vs no fix pass yet since your rejection (waiting). */}
-          {naState === "still-unaltered" && (
-            <p
-              className="qar-fp-unchanged"
-              data-qar-na="still-unaltered"
-              data-qatip="A fix pass ran after your rejection (the item was re-queued, or the round was marked handled), and the content hash still equals the one recorded at your rejection"
+          {/* ONE LINE, the context on expand (0.4.1; Arty 2026-12-28: "too much
+              context forced into it. It should be expandable instead"). Keyed by
+              item, so the next item starts collapsed again. */}
+          {naState && (
+            <details
+              key={`${current.id}:${naState}`}
+              className={naState === "still-unaltered" ? "qar-fp-unchanged" : "qar-fp-pending"}
+              data-qar-na={naState}
             >
-              ⚠ STILL NOT ALTERED after a fix round
+              <summary>
+                {naState === "still-unaltered" ? "⚠ Not altered after a fix round" : "⏳ Not worked on yet"}
+              </summary>
+              <small>
+                {naState === "still-unaltered"
+                  ? "A fix pass ran after your rejection, and this content is still exactly what you rejected."
+                  : "No fix pass has run since your rejection, so nothing has changed here yet."}
+              </small>
               {rejectionNote && <small>Your rejection note: {rejectionNote}</small>}
-            </p>
-          )}
-          {naState === "pending-sweep" && (
-            <p
-              className="qar-fp-pending"
-              data-qar-na="pending-sweep"
-              data-qatip="No fix pass has run since your rejection yet - the content is unchanged because nobody has worked on it"
-            >
-              ⏳ Not worked on yet: unchanged since your rejection, waiting for the fix pass
-              {rejectionNote && <small>Your rejection note: {rejectionNote}</small>}
-            </p>
+            </details>
           )}
           {!revisitDisplay && fpStatus === "changed" && (
             <p

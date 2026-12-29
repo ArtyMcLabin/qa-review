@@ -124,6 +124,38 @@ describe("pop-out panel", () => {
     expect(sessionStorage.getItem(POPOUT_PREF_KEY)).toBe("1");
   });
 
+  it("asks for the screens BEFORE opening the window, then moves it to the screen on the LEFT (0.4.1)", async () => {
+    const popup = fakePopup();
+    const moveTo = vi.fn();
+    popup.moveTo = moveTo;
+    const order: string[] = [];
+    const MAIN = { availLeft: 0, availTop: 0, availWidth: 1920, availHeight: 1040, isPrimary: true };
+    const SECOND = { ...MAIN, availLeft: -1920, isPrimary: false };
+    vi.stubGlobal("getScreenDetails", () => {
+      order.push("screens");
+      return Promise.resolve({ screens: [MAIN, SECOND], currentScreen: MAIN });
+    });
+    vi.spyOn(window, "open").mockImplementation(() => {
+      order.push("open");
+      return popup;
+    });
+    await renderOverlay();
+    await act(async () => popBtn()!.click());
+    expect(order).toEqual(["screens", "open"]);
+    expect(moveTo.mock.calls[0][0]).toBeLessThan(0);
+    expect(popup.document.querySelector("[data-qar-popout-hint]")).toBeNull();
+  });
+
+  it("says why when a second screen is there but the browser refused it (0.4.1)", async () => {
+    const popup = fakePopup();
+    vi.stubGlobal("getScreenDetails", () => Promise.reject(new Error("denied")));
+    vi.stubGlobal("screen", { isExtended: true });
+    vi.spyOn(window, "open").mockReturnValue(popup);
+    await renderOverlay();
+    await act(async () => popBtn()!.click());
+    expect(popup.document.querySelector('[data-qar-popout-hint="refused"]')).not.toBeNull();
+  });
+
   it("buttons and keyboard in the pop-out still drive the review", async () => {
     const popup = fakePopup();
     vi.spyOn(window, "open").mockReturnValue(popup);

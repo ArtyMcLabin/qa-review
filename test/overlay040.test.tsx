@@ -381,6 +381,14 @@ describe("item 7: the two NOT-ALTERED states", () => {
     const badge = document.querySelector('[data-qar-na="still-unaltered"]');
     expect(badge?.textContent).toContain("Your rejection note: bad");
   });
+
+  it("the warning is one line; its context sits behind a click (0.4.1)", async () => {
+    await render({ verdicts: { a: { prevVerdict: "reject", revisitReason: "fixed", fp: fpA, note: "bad" } } });
+    const badge = document.querySelector<HTMLDetailsElement>('[data-qar-na="still-unaltered"]')!;
+    expect(badge.tagName).toBe("DETAILS");
+    expect(badge.open).toBe(false);
+    expect(badge.querySelector("summary")!.textContent).toBe("⚠ Not altered after a fix round");
+  });
 });
 
 describe("item 3: tooltips and the pop-out's look", () => {

@@ -131,6 +131,8 @@ export const QA_STYLES = `
 .qar-fp-unchanged{margin:8px 0 0;border-radius:6px;border:1px solid rgba(239,68,68,.6);
   background:rgba(127,29,29,.35);padding:6px 8px;font-size:12px;font-weight:700;color:#fecaca;}
 .qar-fp-unchanged small{display:block;margin-top:4px;font-weight:400;color:#fca5a5;}
+.qar-fp-unchanged summary,.qar-fp-pending summary{cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.qar-popout-hint{margin:0 0 8px;font-size:11px;line-height:1.4;color:#94a3b8;}
 .qar-fp-changed{margin:8px 0 0;font-size:11px;color:#94a3b8;}
 
 /* ---- sub-highlight mark: injected into PAGE content, i.e. OUTSIDE any

@@ -12,6 +12,12 @@
 //     window.getScreenDetails). With permission we know every screen and move
 //     the window onto one that is not the current one. No API / permission
 //     denied = the guess stands; the window still opens.
+//
+// ORDER MATTERS (0.4.1): the screen request must START BEFORE window.open.
+// window.open uses up the click's user activation, and without it the browser
+// refuses to show its permission prompt (NotAllowedError: "Transient activation
+// is required to request permission"). 0.3.14 asked afterwards, so the prompt
+// never appeared and the window never left the current screen.
 
 export const POPOUT_WINDOW_NAME = "qa-review-panel";
 export const POPOUT_WIDTH = 380;
@@ -82,25 +88,54 @@ export function featuresFor(p: Placement): string {
   return `popup=yes,width=${p.width},height=${p.height},left=${p.left},top=${p.top}`;
 }
 
-type ScreenDetailsLike = { screens: readonly (ScreenBox & { isPrimary?: boolean })[]; currentScreen: ScreenBox };
+export interface ScreenDetailsLike {
+  screens: readonly (ScreenBox & { isPrimary?: boolean })[];
+  currentScreen: ScreenBox;
+}
 
-/** Move an open pop-out onto another screen when the Window Management API allows it. */
-export async function moveToOtherScreen(popup: Window, opener: Window = window): Promise<boolean> {
+/**
+ * Ask the browser for every screen. Call it inside the click and BEFORE
+ * window.open (see the header). Never rejects: null = no API, or refused.
+ */
+export function requestScreens(opener: Window = window): Promise<ScreenDetailsLike | null> {
   const getDetails = (opener as unknown as { getScreenDetails?: () => Promise<ScreenDetailsLike> }).getScreenDetails;
-  if (typeof getDetails !== "function") return false;
+  if (typeof getDetails !== "function") return Promise.resolve(null);
   try {
-    const details = await getDetails.call(opener);
-    const target = pickOtherScreen(details.screens, details.currentScreen);
-    if (!target || popup.closed) return false;
-    const p = placeOnScreen(target);
+    return getDetails.call(opener).catch(() => null);
+  } catch {
+    return Promise.resolve(null);
+  }
+}
+
+/**
+ * "moved" = it is on another screen now; "single" = there is no other screen;
+ * "refused" = there is one, but the browser did not let us use it (the panel
+ * then says how to allow it); "closed" = the window went away meanwhile.
+ */
+export type PopoutPlacementResult = "moved" | "single" | "refused" | "closed";
+
+/** Move an open pop-out onto another screen once the browser tells us the screens. */
+export async function moveToOtherScreen(
+  popup: Window,
+  screens: Promise<ScreenDetailsLike | null>,
+  opener: Window = window,
+): Promise<PopoutPlacementResult> {
+  const details = await screens;
+  if (popup.closed) return "closed";
+  if (!details) {
+    // `isExtended` needs no permission: more than one screen is connected.
+    return (opener.screen as Screen & { isExtended?: boolean }).isExtended ? "refused" : "single";
+  }
+  const target = pickOtherScreen(details.screens, details.currentScreen);
+  if (!target) return "single";
+  const p = placeOnScreen(target);
+  try {
     popup.moveTo(p.left, p.top);
     popup.resizeTo(p.width, p.height);
-    return true;
   } catch {
-    // Permission denied or API refused: the synchronous guess stands. Not an
-    // error the reviewer must see - the window is open either way.
-    return false;
+    return "refused";
   }
+  return "moved";
 }
 
 /**

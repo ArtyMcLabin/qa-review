@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.1 - 2026-12-29
+
+- POP-OUT REALLY REACHES THE OTHER SCREEN: the screen request ran after
+  `window.open`, which had already used up the click, so Chromium refused to
+  show its permission prompt ("Transient activation is required") and the
+  window stayed on the current screen; the no-permission guess only looks to
+  the right. The request now starts before the window opens, so the browser
+  asks once per site and the window moves to the other screen on any side.
+  While it asks, or if it was refused with a second screen connected, the
+  panel says so. `moveToOtherScreen` now takes the pending screens and returns
+  a `PopoutPlacementResult`.
+- NOT-ALTERED WARNING IS ONE LINE: the explanation and the rejection note are
+  behind a click on the badge, collapsed again on every item.
+
 ## 0.4.0 - 2026-12-28
 
 Nine items from one review session. New

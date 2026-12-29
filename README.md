@@ -40,8 +40,8 @@ switches never lose progress.
 - **NOT-ALTERED poka-yoke** - every verdict stores a content fingerprint; a
   re-shown rejected item whose content still hashes identical gets a
   system-computed badge in one of two states (see "Not-altered states" below):
-  "not worked on yet" (no fix pass since your rejection) or "STILL NOT ALTERED
-  after a fix round".
+  "not worked on yet" (no fix pass since your rejection) or "Not altered after
+  a fix round".
 - **Device-split approvals** - items can require per-device sign-off
   (PC/mobile); approved only when every required device approved. Plain
   historical approvals are grandfathered as fully approved.
@@ -74,6 +74,8 @@ switches never lose progress.
   plain fallback); the page keeps its highlights, closing the window docks it.
   The window gets the page's stylesheets, classes and font, so it looks the
   same as in the page; tooltips flip inside the window instead of clipping.
+  The first pop-out on a site makes the browser ask for "Window management":
+  Allow lets the window open on the other screen, whichever side it is on.
 - **No CSS toolchain required** - the overlay injects its own stylesheet;
   brand colors come from a small theme prop.
 
@@ -226,11 +228,13 @@ omitted) plus a top-level `roundHandledAt` (ISO or null).
 A rejected item whose content fingerprint is still identical to the one stored
 with the rejection shows one of two badges, decided by ledger timestamps only:
 
-1. **STILL NOT ALTERED after a fix round** (red) - after the rejection, a fix
+1. **Not altered after a fix round** (red) - after the rejection, a fix
    pass happened: the item was re-queued with `revisitReason`, OR the target's
    `roundHandledAt` is later than the rejection's `verdictAt`.
 2. **Not worked on yet** (grey, dashed) - neither happened yet: the content is
    unchanged because nobody has worked on it.
+
+Each badge is one line; the explanation and the rejection note open on click.
 
 A verdict given in the current sitting never shows a badge (walking back with
 Prev is navigation, not a revisit). Rows written before 0.4.0 get `verdictAt`

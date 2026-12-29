@@ -75,7 +75,7 @@ export {
   type CodenameEntry,
 } from "../shared/codename.js";
 export { ensureQAStyles } from "./styles.js";
-export { mirrorHostStyles } from "./popout.js";
+export { mirrorHostStyles, type PopoutPlacementResult } from "./popout.js";
 export {
   placePanel,
   placeBubble,
